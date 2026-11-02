@@ -120,6 +120,40 @@ planner is used. The checkpoint must use joint/action keys
 and disable `use_6d_rotation` and `use_relative_action`. End-effector checkpoints are rejected,
 even when their denormalized output also has 14 dimensions.
 
+The policy and the UMT5 text encoder do not fit on one 24 GB B60 together. Set
+`HOST_TEXT_DEVICE=xpu:1` to load the text encoder on the second card (policy about 18.5 GB on
+`xpu:0`, text encoder about 11.5 GB on `xpu:1`). `bash host_click_bell_server.sh` sets this and
+defaults to the Stage 1 step-500 checkpoint. Demo frames are resampled with the same
+`resample_indices(n, 30, 24)` used to prepare the training data (override with
+`demo_source_fps` / `demo_target_fps`).
+
+### RoboTwin open-loop check (run before closed-loop evaluation)
+
+`evaluate_robotwin_xpu_openloop.py` scores a checkpoint against expert qpos without the
+simulator. It walks each episode in time order, predicting one action chunk every
+`max_action_len` frames without resetting the evaluator, so the demonstration window advances
+as in closed loop. Every chunk is compared with the expert's next frames and with a "hold the
+current qpos" baseline. It covers one validation episode per training task (`seen`), held-out
+click_bell episodes (`heldout`), and click_bell paired with an unrelated task's demonstration
+(`wrong_demo`):
+
+```bash
+cd /llm/zhuyong/vla/HOST
+conda activate HOST_Policy
+python policy_training/scripts/evaluate_robotwin_xpu_openloop.py \
+  --checkpoint-dir /llm/models/HOST/robotwin_stage1_fixed_20261030_153945/step_500 \
+  --output-dir /llm/models/HOST/validation/openloop_step500
+```
+
+It takes about 6 minutes (28 chunks) and uses `xpu:0` for the policy and `xpu:1` for the text
+encoder. `summary.json` reports per-group arm-joint MAE in radians (`mae_model` vs `mae_hold`),
+predicted vs expert motion, gripper error, and `wrong_demo_vs_correct`: the same observations
+scored with the correct and an unrelated demonstration. Treat `beats_hold_on_seen_tasks: false`
+as "the checkpoint has not learned usable actions". If the correct and wrong demos give about
+the same error, the policy is ignoring the demonstration video. For Stage 1 step 500 the result
+is seen 0.497 vs hold 0.130, all 28 chunks worse than hold, and correct vs wrong demo
+0.319 vs 0.320.
+
 ### Released checkpoint XPU validation (no robot actions)
 
 Run inside `test-image_zy_b8.1_conda`; this script uses downloaded assets only and does not

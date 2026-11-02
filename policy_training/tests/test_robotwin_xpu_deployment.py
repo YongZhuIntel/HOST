@@ -23,6 +23,7 @@ from self_grounded_prediction.models.wan22.self_grounded_predictor import SelfGr
 from self_grounded_predictor_eval import SelfGroundedPredictorEval
 from self_grounded_prediction.trainer import Wan22Trainer
 from train_robotwin_xpu_stage1 import initialize_qpos_encoder
+from evaluate_robotwin_xpu_openloop import chunk_metrics, joints_dict, summarize
 
 
 class RobotwinDeploymentTests(unittest.TestCase):
@@ -304,6 +305,53 @@ class RobotwinDeploymentTests(unittest.TestCase):
             initialize_qpos_encoder(model, "neutral", resuming=False)
         with self.assertRaisesRegex(ValueError, "Unknown qpos"):
             initialize_qpos_encoder(model, "unknown", resuming=False)
+
+    def test_openloop_hold_baseline_scores_zero_for_static_expert(self):
+        qpos = np.tile(np.arange(14, dtype=np.float32), (30, 1))
+        metrics = chunk_metrics(qpos[:24] + 0.5, qpos, t=0)
+        self.assertEqual(metrics["mae_hold"], 0.0)
+        self.assertAlmostEqual(metrics["mae_model"], 0.5)
+        self.assertAlmostEqual(metrics["pred_motion"], 0.5)
+        self.assertEqual(metrics["expert_motion"], 0.0)
+
+    def test_openloop_pads_short_expert_tail_with_last_frame(self):
+        qpos = np.zeros((5, 14), dtype=np.float32)
+        qpos[-1, :6] = 1.0
+        metrics = chunk_metrics(np.zeros((24, 14), dtype=np.float32), qpos, t=2)
+        # Two remaining expert frames; the last (arm=1 on 6 of 12 arm joints) fills the tail.
+        self.assertAlmostEqual(metrics["mae_hold"], 23 / 24 * 0.5)
+
+    def test_openloop_summary_gates_on_seen_tasks(self):
+        cases = [
+            {"group": "seen", "observed": "a/ep45", "t": 0, "mae_model": 0.1, "mae_hold": 0.2, "pred_motion": 0, "expert_motion": 0,
+             "gripper_mae_model": 0, "gripper_mae_hold": 0},
+            {"group": "heldout", "observed": "bell/ep10", "t": 0, "mae_model": 0.9, "mae_hold": 0.2, "pred_motion": 0, "expert_motion": 0,
+             "gripper_mae_model": 0, "gripper_mae_hold": 0},
+        ]
+        summary = summarize(cases)
+        self.assertTrue(summary["beats_hold_on_seen_tasks"])
+        self.assertEqual(summary["heldout"]["chunks_worse_than_hold"], 1)
+        cases[0]["mae_model"] = 0.3
+        self.assertFalse(summarize(cases)["beats_hold_on_seen_tasks"])
+
+    def test_openloop_wrong_demo_is_compared_on_matching_observations(self):
+        base = {"pred_motion": 0, "expert_motion": 0, "gripper_mae_model": 0,
+                "gripper_mae_hold": 0, "mae_hold": 0.1}
+        cases = [
+            {**base, "group": "heldout", "observed": "bell/ep10", "t": 0, "mae_model": 0.2},
+            {**base, "group": "heldout", "observed": "bell/ep20", "t": 0, "mae_model": 0.9},
+            {**base, "group": "wrong_demo", "observed": "bell/ep10", "t": 0, "mae_model": 0.6},
+        ]
+        paired = summarize(cases)["wrong_demo_vs_correct"]
+        self.assertEqual(paired["chunks"], 1)
+        self.assertAlmostEqual(paired["mae_correct_demo"], 0.2)
+        self.assertAlmostEqual(paired["mae_wrong_demo"], 0.6)
+
+    def test_openloop_joints_follow_robotwin_qpos_order(self):
+        joints = joints_dict(np.arange(14, dtype=np.float32))
+        self.assertEqual(joints["left_arm"], [0, 1, 2, 3, 4, 5])
+        self.assertEqual(joints["left_gripper"], 6.0)
+        self.assertEqual(joints["right_gripper"], 13.0)
 
 
 if __name__ == "__main__":

@@ -96,6 +96,35 @@ checkpoint 的 `joint_keys`、`action_keys` 必须均为
 且关闭 `use_6d_rotation` 和 `use_relative_action`；服务端会拒绝末端位姿 checkpoint，
 即使反归一化输出同样为 14 维也不允许作为 qpos 执行。
 
+策略模型与 UMT5 文本编码器无法同时放进一张 24 GB 的 B60。设置 `HOST_TEXT_DEVICE=xpu:1`
+可把文本编码器放到第二张卡（`xpu:0` 上策略约 18.5 GB，`xpu:1` 上文本编码器约 11.5 GB）。
+`bash host_click_bell_server.sh` 已设置该项，并默认加载 Stage 1 第 500 步 checkpoint。
+演示帧会按准备训练数据时相同的 `resample_indices(n, 30, 24)` 抽帧，可用
+`demo_source_fps` / `demo_target_fps` 覆盖。
+
+### RoboTwin 开环检查（闭环评测前先跑）
+
+`evaluate_robotwin_xpu_openloop.py` 不启动仿真，直接拿专家 qpos 给 checkpoint 打分。
+它沿每个回合按时间顺序，每隔 `max_action_len` 帧预测一次动作片段，中途不重置评估器，
+因此演示窗口会像闭环一样向前推进。每个片段都与专家接下来的轨迹、以及"保持当前 qpos"
+基线比较。评估覆盖：每个训练任务各一个验证回合（`seen`）、留出的 click_bell 回合
+（`heldout`），以及 click_bell 配上不相关任务演示的对照（`wrong_demo`）：
+
+```bash
+cd /llm/zhuyong/vla/HOST
+conda activate HOST_Policy
+python policy_training/scripts/evaluate_robotwin_xpu_openloop.py \
+  --checkpoint-dir /llm/models/HOST/robotwin_stage1_fixed_20261030_153945/step_500 \
+  --output-dir /llm/models/HOST/validation/openloop_step500
+```
+
+约 6 分钟（28 个片段），策略用 `xpu:0`，文本编码器用 `xpu:1`。`summary.json` 按组给出
+手臂关节平均绝对误差（弧度，`mae_model` 对比 `mae_hold`）、预测与专家的移动幅度、夹爪误差，
+以及 `wrong_demo_vs_correct`：同一观测分别配正确演示和不相关演示时的误差。
+`beats_hold_on_seen_tasks: false` 表示该 checkpoint 尚未学会可用动作；若正确与错误演示误差
+相近，说明策略没有利用演示视频。Stage 1 第 500 步的结果：训练任务 0.497 对基线 0.130，
+28 个片段全部不如基线；正确与错误演示为 0.319 对 0.320。
+
 ## 模型准备
 
 以下步骤在训练和推理前都需要完成。

@@ -1,0 +1,219 @@
+"""Open-loop RoboTwin check: compare predicted qpos chunks with expert qpos and a hold baseline.
+
+Observations are taken from expert episodes in time order (every `max_action_len` frames)
+without resetting the evaluator, so the demonstration window advances as in closed loop.
+A checkpoint whose arm-joint error is not below the "hold current qpos" baseline on training
+tasks has not learned usable actions and should not be evaluated in simulation yet.
+"""
+from __future__ import annotations
+
+import argparse
+from io import BytesIO
+import json
+import logging
+import os
+from pathlib import Path
+import statistics
+import sys
+import time
+
+import _ensure_project_src
+
+_ensure_project_src.ensure()
+
+import h5py
+import numpy as np
+from PIL import Image
+
+from prepare_robotwin_xpu_data import DATASET, KEYS, TRAIN_TASKS, VIEWS, WIDTHS, resample_indices, write_json
+
+logger = logging.getLogger(__name__)
+ARM_COLUMNS = np.r_[0:6, 7:13]
+GRIPPER_COLUMNS = [6, 13]
+
+
+def joints_dict(qpos: np.ndarray) -> dict:
+    joints, offset = {}, 0
+    for key, width in zip(KEYS, WIDTHS):
+        values = qpos[offset:offset + width]
+        joints[key] = values.tolist() if width > 1 else float(values[0])
+        offset += width
+    return joints
+
+
+def chunk_metrics(predicted: np.ndarray, qpos: np.ndarray, t: int) -> dict:
+    """Score one predicted chunk against expert qpos[t+1 : t+1+K] (end-padded)."""
+    horizon = len(predicted)
+    target = qpos[t + 1:t + 1 + horizon]
+    if len(target) == 0:
+        raise ValueError(f"No expert frames after t={t}")
+    if len(target) < horizon:
+        target = np.vstack([target, np.repeat(target[-1:], horizon - len(target), axis=0)])
+    hold = np.repeat(qpos[t:t + 1], horizon, axis=0)
+    arm = ARM_COLUMNS
+    return {
+        "mae_model": float(np.abs(predicted[:, arm] - target[:, arm]).mean()),
+        "mae_hold": float(np.abs(hold[:, arm] - target[:, arm]).mean()),
+        "pred_motion": float(np.abs(predicted[-1, arm] - qpos[t, arm]).mean()),
+        "expert_motion": float(np.abs(target[-1, arm] - qpos[t, arm]).mean()),
+        "gripper_mae_model": float(np.abs(predicted[:, GRIPPER_COLUMNS] - target[:, GRIPPER_COLUMNS]).mean()),
+        "gripper_mae_hold": float(np.abs(hold[:, GRIPPER_COLUMNS] - target[:, GRIPPER_COLUMNS]).mean()),
+    }
+
+
+def summarize(cases: list[dict]) -> dict:
+    groups = {}
+    for case in cases:
+        groups.setdefault(case["group"], []).append(case)
+    summary = {}
+    for group, rows in groups.items():
+        mean = lambda key: statistics.mean(row[key] for row in rows)
+        summary[group] = {
+            "chunks": len(rows),
+            "mae_model": mean("mae_model"), "mae_hold": mean("mae_hold"),
+            "pred_motion": mean("pred_motion"), "expert_motion": mean("expert_motion"),
+            "gripper_mae_model": mean("gripper_mae_model"), "gripper_mae_hold": mean("gripper_mae_hold"),
+            "chunks_worse_than_hold": sum(row["mae_model"] > row["mae_hold"] for row in rows),
+        }
+    # Same observations scored with the correct vs. an unrelated demonstration.
+    correct = {(row["observed"], row["t"]): row for row in groups.get("heldout", [])}
+    pairs = [(correct[key], row) for row in groups.get("wrong_demo", [])
+             if (key := (row["observed"], row["t"])) in correct]
+    if pairs:
+        summary["wrong_demo_vs_correct"] = {
+            "chunks": len(pairs),
+            "mae_correct_demo": statistics.mean(right["mae_model"] for right, _ in pairs),
+            "mae_wrong_demo": statistics.mean(wrong["mae_model"] for _, wrong in pairs),
+        }
+    seen = summary.get("seen")
+    summary["beats_hold_on_seen_tasks"] = bool(seen and seen["mae_model"] < seen["mae_hold"])
+    return summary
+
+
+def load_prepared_episode(episode: Path):
+    rows = json.loads((episode / f"{episode.name}.json").read_text())["data"]
+    qpos = np.array([
+        np.concatenate([np.atleast_1d(row[key]) for key in KEYS]) for row in rows
+    ], dtype=np.float32)
+    frames = {
+        view: [np.array(Image.open(path).convert("RGB")) for path in sorted((episode / view).glob("*.jpg"))]
+        for view in VIEWS
+    }
+    if any(len(view_frames) != len(qpos) for view_frames in frames.values()):
+        raise ValueError(f"Frame/qpos length mismatch in {episode}")
+    return qpos, frames
+
+
+def load_raw_episode(path: Path, source_fps: int, target_fps: int):
+    """Read a RoboTwin HDF5 episode with the same resampling and view layout as training."""
+    with h5py.File(path, "r") as episode:
+        indices = resample_indices(len(episode["joint_action/vector"]), source_fps, target_fps)
+        qpos = np.asarray(episode["joint_action/vector"], dtype=np.float32)[indices]
+
+        def decode(camera):
+            images = episode[f"observation/{camera}/rgb"]
+            return [np.array(Image.open(BytesIO(bytes(images[i]))).convert("RGB")) for i in indices]
+
+        head, left, right = decode("head_camera"), decode("left_camera"), decode("right_camera")
+    wrist = [np.concatenate(pair, axis=1) for pair in zip(left, right)]
+    return qpos, {VIEWS[0]: head, VIEWS[1]: wrist}
+
+
+def rollout(evaluator, group, name, observed, demo, instruction, max_chunks, seed, cases, observed_name=None):
+    qpos, frames = observed
+    evaluator.set_task_video_frames(demo[1])
+    for chunk, t in enumerate(range(0, len(qpos) - 1, evaluator.max_action_len)):
+        if chunk >= max_chunks:
+            break
+        result = evaluator.infer_real(
+            observations={view: frames[view][t] for view in VIEWS},
+            joints=joints_dict(qpos[t]), instruction=instruction, seed=seed,
+        )
+        case = {
+            "group": group, "case": name, "observed": observed_name or name, "t": t,
+            "episode_frames": len(qpos),
+            "true_progress": t / (len(qpos) - 1),
+            "pred_progress": [result["predicted_start_progress"], result["predicted_progress"]],
+            **chunk_metrics(np.asarray(result["action_raw"], dtype=np.float32), qpos, t),
+        }
+        cases.append(case)
+        logger.info("%s t=%d model=%.3f hold=%.3f", name, t, case["mae_model"], case["mae_hold"])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--checkpoint-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--data-dir", type=Path, default=Path("/llm/datasets/HOST/robotwin_prepared"))
+    parser.add_argument("--heldout-dir", type=Path,
+                        default=Path("/llm/zhuyong/RoboTwin/data/click_bell/aloha-agilex_clean"))
+    parser.add_argument("--heldout-episodes", type=int, nargs="+", default=[10, 20])
+    parser.add_argument("--heldout-demo-episode", type=int, default=3)
+    parser.add_argument("--source-fps", type=int, default=30)
+    parser.add_argument("--target-fps", type=int, default=24)
+    parser.add_argument("--model-root", type=Path, default=Path("/llm/models/HOST"))
+    parser.add_argument("--device", default="xpu:0")
+    parser.add_argument("--text-device", default="xpu:1")
+    parser.add_argument("--checkpoint-step", type=int)
+    parser.add_argument("--max-chunks", type=int, default=6, help="Chunks scored per episode")
+    parser.add_argument("--seed", type=int, default=0)
+    args = parser.parse_args()
+    if args.output_dir.exists():
+        raise FileExistsError(f"Output already exists: {args.output_dir}")
+
+    root = args.model_root
+    os.environ.update(
+        DIFFSYNTH_MODEL_BASE_PATH=str(root / "diffsynth"), DIFFSYNTH_SKIP_DOWNLOAD="true",
+        HF_HUB_OFFLINE="1", HF_HOME=str(root / ".cache/huggingface"),
+        TORCH_HOME=str(root / ".cache/torch"), XFORMERS_DISABLED="1",
+    )
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "eval/real_openloop"))
+    from self_grounded_predictor_eval import SelfGroundedPredictorEval
+
+    start = time.monotonic()
+    evaluator = SelfGroundedPredictorEval(
+        checkpoint_dir=str(args.checkpoint_dir), dataset_name=DATASET, views=VIEWS,
+        checkpoint_step=args.checkpoint_step, device=args.device, text_device=args.text_device,
+    )
+    cases = []
+    for task in TRAIN_TASKS:
+        episodes = sorted((args.data_dir / "val" / task).glob("episode*"))
+        if len(episodes) < 2:
+            raise ValueError(f"Need two validation episodes for {task}")
+        instruction = (episodes[0] / "instruction.txt").read_text().strip()
+        rollout(evaluator, "seen", f"{task}/{episodes[0].name}", load_prepared_episode(episodes[0]),
+                load_prepared_episode(episodes[1]), instruction, args.max_chunks, args.seed, cases)
+
+    heldout = lambda episode: load_raw_episode(
+        args.heldout_dir / "data" / f"episode{episode}.hdf5", args.source_fps, args.target_fps,
+    )
+    heldout_task = args.heldout_dir.parent.name
+    demo = heldout(args.heldout_demo_episode)
+    for episode in args.heldout_episodes:
+        instruction = json.loads(
+            (args.heldout_dir / "instructions" / f"episode{episode}.json").read_text()
+        )["seen"][0]
+        rollout(evaluator, "heldout", f"{heldout_task}/episode{episode}", heldout(episode), demo,
+                instruction, args.max_chunks, args.seed, cases)
+        if episode == args.heldout_episodes[0]:
+            # Control: same observations with an unrelated task's demonstration. Matching
+            # errors mean the policy ignores the demonstration video.
+            other_task = next(iter(TRAIN_TASKS))
+            other = sorted((args.data_dir / "val" / other_task).glob("episode*"))[1]
+            rollout(evaluator, "wrong_demo", f"{heldout_task}/episode{episode}+{other_task}_demo",
+                    heldout(episode), load_prepared_episode(other), instruction,
+                    args.max_chunks, args.seed, cases,
+                    observed_name=f"{heldout_task}/episode{episode}")
+
+    args.output_dir.mkdir(parents=True)
+    summary = summarize(cases)
+    summary["checkpoint_dir"] = str(args.checkpoint_dir)
+    summary["seconds"] = time.monotonic() - start
+    write_json(args.output_dir / "cases.json", cases)
+    write_json(args.output_dir / "summary.json", summary)
+    logger.info("Summary: %s", json.dumps(summary, indent=2))
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    main()
