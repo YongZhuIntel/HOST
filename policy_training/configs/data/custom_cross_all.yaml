@@ -20,6 +20,8 @@ train:
   use_6d_rotation: true             # Euler -> 6D rotation (action_dim=20 for dual-arm)
   use_relative_action: true
   skip_no_action: true
+  pad_to_model_dims: false          # opt-in: zero-pad qpos and mask padded action dimensions
+  min_episode_seconds: 4
 
   # Static frame removal
   remove_static_frames: true
@@ -157,6 +159,8 @@ val:
   use_6d_rotation: ${data.train.use_6d_rotation}
   use_relative_action: ${data.train.use_relative_action}
   skip_no_action: true
+  pad_to_model_dims: ${data.train.pad_to_model_dims}
+  min_episode_seconds: ${data.train.min_episode_seconds}
 
   # Static frame removal
   remove_static_frames: ${data.train.remove_static_frames}
@@ -213,6 +217,8 @@ extra_val:
     use_6d_rotation: ${data.train.use_6d_rotation}
     use_relative_action: ${data.train.use_relative_action}
     skip_no_action: true
+    pad_to_model_dims: ${data.train.pad_to_model_dims}
+    min_episode_seconds: ${data.train.min_episode_seconds}
 
     remove_static_frames: ${data.train.remove_static_frames}
     static_rot_threshold: ${data.train.static_rot_threshold}

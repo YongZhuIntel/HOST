@@ -138,6 +138,44 @@ def _resolve_configs(model_id: str, tokenizer_model_id: str, redirect_common_fil
     return dit_config, text_config, vae_config, tokenizer_config
 
 
+def _load_text_encoder_and_tokenizer(
+    text_config, tokenizer_config, device, torch_dtype, tokenizer_max_len,
+) -> tuple[WanTextEncoder, HuggingfaceTokenizer]:
+    text_encoder = _load_registered_model(
+        text_config.path,
+        "wan_video_text_encoder",
+        torch_dtype=torch_dtype,
+        device=device,
+    )
+    tokenizer = HuggingfaceTokenizer(
+        name=tokenizer_config.path,
+        seq_len=int(tokenizer_max_len),
+        clean="whitespace",
+    )
+    return text_encoder, tokenizer
+
+
+def load_wan22_text_encoder(
+    device: str,
+    torch_dtype: torch.dtype = torch.bfloat16,
+    model_id: str = "Wan-AI/Wan2.2-TI2V-5B",
+    tokenizer_model_id: str = "Wan-AI/Wan2.1-T2V-1.3B",
+    tokenizer_max_len: int = 512,
+    redirect_common_files: bool = True,
+) -> tuple[WanTextEncoder, HuggingfaceTokenizer]:
+    """Load only the UMT5 text encoder and tokenizer, e.g. onto a second device."""
+    _, text_config, _, tokenizer_config = _resolve_configs(
+        model_id=model_id,
+        tokenizer_model_id=tokenizer_model_id,
+        redirect_common_files=redirect_common_files,
+    )
+    text_config.download_if_necessary()
+    tokenizer_config.download_if_necessary()
+    return _load_text_encoder_and_tokenizer(
+        text_config, tokenizer_config, device, torch_dtype, tokenizer_max_len,
+    )
+
+
 def load_wan22_ti2v_5b_components(
     device: str = "cuda",
     torch_dtype: torch.dtype = torch.bfloat16,
@@ -189,16 +227,8 @@ def load_wan22_ti2v_5b_components(
     text_encoder_path: str | None = None
     tokenizer_path: str | None = None
     if load_text_encoder:
-        text_encoder = _load_registered_model(
-            text_config.path,
-            "wan_video_text_encoder",
-            torch_dtype=torch_dtype,
-            device=device,
-        )
-        tokenizer = HuggingfaceTokenizer(
-            name=tokenizer_config.path,
-            seq_len=int(tokenizer_max_len),
-            clean="whitespace",
+        text_encoder, tokenizer = _load_text_encoder_and_tokenizer(
+            text_config, tokenizer_config, device, torch_dtype, tokenizer_max_len,
         )
         text_encoder_path = str(text_config.path)
         tokenizer_path = str(tokenizer_config.path)

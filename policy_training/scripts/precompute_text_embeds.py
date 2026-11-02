@@ -22,6 +22,7 @@ from self_grounded_prediction.models.wan22.helpers.loader import _load_registere
 from self_grounded_prediction.models.wan22.wan_video_text_encoder import HuggingfaceTokenizer
 from self_grounded_prediction.utils.config_resolvers import register_default_resolvers
 from self_grounded_prediction.utils.logging_config import get_logger, setup_logging
+from self_grounded_prediction.utils.pytorch_utils import resolve_torch_device
 
 register_default_resolvers()
 logger = get_logger(__name__)
@@ -33,15 +34,20 @@ DEFAULT_CONTEXT_LEN = 128
 DEFAULT_BATCH_SIZE = 16
 
 
-def _init_distributed():
+def _init_distributed(device: torch.device):
     world_size = int(os.environ.get("WORLD_SIZE", "1"))
     if world_size <= 1:
         return False, 0, 1, 0
 
     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    backend = "nccl" if torch.cuda.is_available() else "gloo"
-    if torch.cuda.is_available():
-        torch.cuda.set_device(local_rank)
+    if device.type == "xpu":
+        backend = "xccl"
+        torch.xpu.set_device(device)
+    elif device.type == "cuda":
+        backend = "nccl"
+        torch.cuda.set_device(device)
+    else:
+        backend = "gloo"
 
     if not dist.is_initialized():
         dist.init_process_group(backend=backend, init_method="env://")
@@ -165,6 +171,11 @@ def _model_id_to_enc_id(model_id: str) -> str:
     return enc_id or "textenc"
 
 
+def _distributed_reduce_device(device: str) -> torch.device:
+    resolved = torch.device(device)
+    return resolved if resolved.type in {"cuda", "xpu"} else torch.device("cpu")
+
+
 def _atomic_torch_save(payload: dict[str, torch.Tensor], output_path: Path):
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.parent / f".{output_path.name}.tmp.{uuid.uuid4().hex}"
@@ -176,14 +187,21 @@ def _atomic_torch_save(payload: dict[str, torch.Tensor], output_path: Path):
 def main(cfg: DictConfig):
     setup_logging(log_level=logging.INFO)
 
-    is_distributed, rank, world_size, local_rank = _init_distributed()
+    model_device = resolve_torch_device(str(cfg.get("device", "auto")))
+    is_distributed, rank, world_size, local_rank = _init_distributed(model_device)
     if is_distributed and rank == 0:
         logger.info("Distributed enabled: world_size=%d", world_size)
-    if (not is_distributed) and torch.cuda.is_available() and torch.cuda.device_count() > 1:
-        logger.info(
-            "Multi-GPU available. To use it, run: torchrun --standalone --nproc_per_node=%d scripts/precompute_text_embeds.py",
-            torch.cuda.device_count(),
-        )
+    if not is_distributed:
+        accelerator = getattr(torch, model_device.type, None)
+        if accelerator is not None and model_device.type in {"cuda", "xpu"}:
+            device_count = accelerator.device_count()
+            if device_count > 1:
+                logger.info(
+                    "Multiple %s devices available. To use them, run: "
+                    "torchrun --standalone --nproc_per_node=%d scripts/precompute_text_embeds.py",
+                    model_device.type.upper(),
+                    device_count,
+                )
 
     overwrite = _to_bool(cfg.get("overwrite", True))
     model_cfg = cfg.model
@@ -209,10 +227,7 @@ def main(cfg: DictConfig):
         logger.warning("No prompts found from tasks.jsonl; nothing to do.")
         return
 
-    if torch.cuda.is_available():
-        device = f"cuda:{local_rank}" if is_distributed else "cuda"
-    else:
-        device = "cpu"
+    device = str(model_device)
     torch_dtype = torch.bfloat16
     model_id = str(model_cfg.get("model_id", DEFAULT_MODEL_ID))
     tokenizer_model_id = str(model_cfg.get("tokenizer_model_id", DEFAULT_TOKENIZER_MODEL_ID))
@@ -280,7 +295,7 @@ def main(cfg: DictConfig):
         fully_cached_global = fully_cached_local
         to_encode_global = len(prompts)
         if is_distributed:
-            reduce_device = torch.device(device) if device.startswith("cuda") else torch.device("cpu")
+            reduce_device = _distributed_reduce_device(device)
             count_tensor = torch.tensor([fully_cached_local, len(prompts)], device=reduce_device, dtype=torch.long)
             dist.all_reduce(count_tensor, op=dist.ReduceOp.SUM)
             fully_cached_global = int(count_tensor[0].item())
@@ -297,7 +312,7 @@ def main(cfg: DictConfig):
     prompts_encoded_local = len(prompts)
     prompts_encoded_global = prompts_encoded_local
     if is_distributed:
-        reduce_device = torch.device(device) if device.startswith("cuda") else torch.device("cpu")
+        reduce_device = _distributed_reduce_device(device)
         count_tensor = torch.tensor([prompts_encoded_local], device=reduce_device, dtype=torch.long)
         dist.all_reduce(count_tensor, op=dist.ReduceOp.SUM)
         prompts_encoded_global = int(count_tensor.item())
@@ -346,7 +361,7 @@ def main(cfg: DictConfig):
 
     over_length_global = over_length_prompts
     if is_distributed:
-        reduce_device = torch.device(device) if device.startswith("cuda") else torch.device("cpu")
+        reduce_device = _distributed_reduce_device(device)
         over_tensor = torch.tensor([over_length_prompts], device=reduce_device, dtype=torch.long)
         dist.all_reduce(over_tensor, op=dist.ReduceOp.SUM)
         over_length_global = int(over_tensor.item())

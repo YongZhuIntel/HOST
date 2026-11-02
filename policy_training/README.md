@@ -62,9 +62,220 @@ pip install -e . --no-deps
 The training/evaluation scripts also place `src/` on `sys.path` directly through
 `scripts/_ensure_project_src.py`.
 
+Training and text-embedding precomputation default to `device=auto`, selecting XPU, CUDA, then
+CPU; Hydra overrides such as `device=xpu:0` and `device=xpu:1` are also supported. The checked-in
+`environment.yml` includes CUDA/NVIDIA-specific dependencies and should not be used directly for
+XPU; use the Intel XPU PyTorch environment in the deployment container.
+
 ## Model Preparation
 
 This step is required before both training and inference.
+
+For RoboTwin XPU deployment, download the released checkpoint and Wan/vision-encoder caches
+from the new environment (the script downloads assets only; it does not convert the HOST
+checkpoint):
+
+```bash
+conda activate HOST_Policy
+bash scripts/download_robotwin_xpu_models.sh /llm/models/HOST
+```
+
+The released `model.pt` still needs to be arranged into the checkpoint layout expected by the
+evaluator. The deployment config's internal DINOv2/SigLIP paths must also be cleared or replaced
+with local paths; the script prints the relevant environment and config notes when it finishes.
+The converted DiffSynth T5/VAE weights are downloaded from ModelScope to avoid the 401 returned by
+the Hugging Face mirror for that repository.
+
+### RoboTwin closed-loop WebSocket
+
+Run the server in the `test-image_zy_b8.1_conda` container. It requires a RoboTwin joint-space
+fine-tuned checkpoint containing `config.yaml` and `checkpoints/weights/step_*.pt`; the released
+raw `model.pt` is not directly compatible with this evaluator:
+
+```bash
+cd /llm/zhuyong/vla/HOST
+export HOST_CHECKPOINT_DIR=/llm/models/HOST/robotwin
+export HOST_DATASET_NAME=robotwin_aloha_joint  # replace with the dataset id in your checkpoint
+export HOST_ROBOTWIN_VIEWS=head_camera,wrist_camera
+bash host_robotwin_server.sh
+```
+
+In another terminal, run the simulator client from RoboTwin (default demo: click_bell episode 3):
+
+```bash
+cd /llm/zhuyong/RoboTwin
+bash host_vla_eval.sh test_num 1 demo_task click_bell demo_episode 3
+```
+
+The server uses the `HOST_Policy` conda environment and the simulator uses `robotwin_test`.
+`HOST_DATASET_NAME` and `HOST_ROBOTWIN_VIEWS` must match the fine-tuned dataset configuration.
+Set `HOST_ROBOTWIN_PORT` and `HOST_SERVER_HOST` to change the port and client destination.
+The client decodes head/left/right RGB frames from the expert HDF5 and sends them via msgpack.
+The server uses the same layout for demos and online observations: head view plus a horizontal
+left/right wrist pair. No decord decoder is loaded in the XPU process. Override the demo file
+with `demo_hdf5 /absolute/path/episode3.hdf5`.
+Both observations and actions use 14-dimensional absolute qpos; no CUDA/cuRobo end-effector
+planner is used. The checkpoint must use joint/action keys
+`["left_arm", "left_gripper", "right_arm", "right_gripper"]` with dimensions `[6,1,6,1]`,
+and disable `use_6d_rotation` and `use_relative_action`. End-effector checkpoints are rejected,
+even when their denormalized output also has 14 dimensions.
+
+### Released checkpoint XPU validation (no robot actions)
+
+Run inside `test-image_zy_b8.1_conda`; this script uses downloaded assets only and does not
+modify the released checkpoint:
+
+```bash
+cd /llm/zhuyong/vla/HOST
+conda run --no-capture-output -n HOST_Policy \
+  python policy_training/scripts/validate_robotwin_xpu.py \
+  --model-root /llm/models/HOST \
+  --device xpu:0 --text-device xpu:1 \
+  --steps 20 --progress-steps 10 --task-video-frames 21 \
+  --output-dir /llm/models/HOST/validation/xpu_full
+```
+
+The script merges the official training task's headwise gate overrides, strictly loads all
+checkpoint keys, and skips redundant DiT/backbone initialization weights. A separate ActionDiT
+backbone conversion is not needed for this validation because the released checkpoint contains
+both experts. T5 runs on the second card and is released before HOST inference on the first card.
+The official `XFORMERS_DISABLED=1` switch makes DINOv2 use PyTorch SDPA instead of CUDA xFormers.
+
+Verified on 2026-10-30 with Torch 2.10.0+xpu and two B60 cards: synthetic images and 20-dimensional
+state, real T5 text, 20 action/video steps + 10 progress steps, and 21 demo frames. Outputs:
+actions `[24,22]`, progress `[2]`, and five 224x448 RGB frames. Inference took 13.54 seconds;
+peak allocated memory was 18.26 GiB (reserved: 18.89 GiB). The output directory contains
+`report.json`, `outputs.pt`, and `predicted_*.png`. This validates P0 model execution, not
+RoboTwin closed-loop success; released end-effector outputs must not be executed as joint actions.
+
+### RoboTwin training-data download (manual execution)
+
+The starter split uses `adjust_bottle`, `lift_pot`, `press_stapler`, and `stack_blocks_two`,
+with 50 aloha-agilex clean episodes each (200 episodes, approximately 1.30 GiB compressed).
+`click_bell` stays held out.
+
+Run inside **`test-image_zy_b8.1_conda`, using the `HOST_Policy` conda environment**:
+
+```bash
+cd /llm/zhuyong/vla/HOST
+# Plan only; no downloads or filesystem writes:
+conda run --no-capture-output -n HOST_Policy \
+  python policy_training/scripts/download_robotwin_xpu_data.py --dry-run
+
+# Actual download; run this manually:
+conda run --no-capture-output -n HOST_Policy \
+  python policy_training/scripts/download_robotwin_xpu_data.py \
+  --output-dir /llm/datasets/HOST/robotwin_raw
+```
+
+The script defaults to `hf-mirror.com` (`HF_ENDPOINT` may override it), pins the upstream
+revision, resumes interrupted downloads when re-run, and verifies sizes and SHA-256 checksums
+before writing `download_manifest.json`. Use `--force-download` to replace damaged downloads.
+Only the four archives are downloaded; extraction, HOST conversion, DTW labeling and training
+are separate steps. Download time depends on network speed and may exceed 30 minutes;
+the assistant has not started the downloads.
+
+### RoboTwin conversion, DTW and text caches
+
+Run inside **the same Docker container's `HOST_Policy` environment**, not the host or `robotwin_test`:
+
+```bash
+cd /llm/zhuyong/vla/HOST
+conda run --no-capture-output -n HOST_Policy \
+  python policy_training/scripts/prepare_robotwin_xpu_data.py \
+  --output-dir /llm/datasets/HOST/robotwin_prepared
+conda run --no-capture-output -n HOST_Policy \
+  python policy_training/scripts/validate_robotwin_xpu_data.py \
+  --data-dir /llm/datasets/HOST/robotwin_prepared --encode-text --all-samples
+```
+
+Conversion verifies archive sizes/SHA-256 and reads only HDF5/JSON members, never pickle.
+It refuses existing output directories; use a new directory and `--limit-episodes 4` for a smoke run.
+Each task uses the first 45 episodes for training and last 5 for validation. Normalization uses
+training data only; task-video peers stay within the same task and split. Exact DTW on normalized
+qpos aligns every episode to a training reference nearest the task's median training length.
+`click_bell` is excluded throughout.
+
+Frames are explicitly resampled from 30 to 24 FPS (`--source-fps` overrides the source rate),
+with indices recorded in `source.json`; `dataset_fps` alone does not resample files.
+The two 224x224 views are head RGB and horizontally concatenated wrists, matching online input.
+The first `seen` instruction is encoded verbatim using real T5 into each episode's `instruction.pt`;
+no dummy context is accepted. Omit `--encode-text` to validate existing caches without re-encoding.
+
+The generated `data_config.yaml` enables `pad_to_model_dims`: absolute qpos is padded from 14 to
+20, followed by progress/valid channels, producing `[24,22]` actions and `[1,20]` proprio.
+`action_dim_mask` excludes only the six padded channels from the loss. Evaluator proprio padding
+uses the same opt-in flag. `min_episode_seconds: 0.5` preserves short episodes; existing configs
+retain no padding and the four-second threshold by default.
+
+Verified on 2026-10-30: all 200 episodes converted in approximately 79 seconds, with a 180/20 split,
+177 unique real T5 prompts, and all 200 samples loaded directly and collated without retries.
+See `data_validation_report.json` in the output directory. This is data validation, not a
+validated qpos policy or a successful closed loop.
+
+### RoboTwin Stage 1 transfer (experimental; manual long runs)
+
+`scripts/train_robotwin_xpu_stage1.py` reuses the trainer's existing Stage 1 freeze policy:
+31,889,432 trainable action I/O, time/text embedding and proprio/progress parameters; transformer
+blocks and the visual encoder stay frozen. It uses single-XPU bf16 AdamW at `1e-5`, clipping at
+1.0, gradient checkpointing and CPU activation offload, without CUDA/DeepSpeed.
+
+**An initial-loss trigger has been isolated:** padded qpos uses different input semantics from
+the released end-effector-pose proprio encoder. Traces show amplified video dynamic cross-attention
+feeding the action branch. The same failing input remains abnormal without autocast, in eval mode
+and with math SDPA. Zero-initializing only the proprio encoder's weights, preserving its bias and
+all real inputs, reduces four fixed sample losses from approximately
+`2.81 / 5.27e7 / 1.33 / 3.52e5` to `2.14 / 7.18 / 1.15 / 4.06`.
+This isolates an input-semantics transfer trigger, not a guarantee of long-run convergence.
+
+The user-approved `--qpos-encoder-init neutral` applies once to a new run, never on resume.
+The Python entry point defaults to `released` for compatibility; the RoboTwin shell launcher
+explicitly selects `neutral`. Start again from released weights rather than resuming an old
+unstable checkpoint. Real qpos remains an input and the encoder must receive gradients and update.
+The default `--max-action-loss 10000` aborts before an optimizer update if any microbatch's
+weighted action loss exceeds that limit or is non-finite. It is an accident guard, not a convergence
+threshold; do not raise it just to bypass an instability.
+
+Reproduction commands, inside **`test-image_zy_b8.1_conda` / `HOST_Policy`**, not on the host:
+
+```bash
+source /root/miniforge3/etc/profile.d/conda.sh
+conda activate HOST_Policy
+cd /llm/zhuyong/vla/HOST
+ulimit -n 65536
+python policy_training/scripts/train_robotwin_xpu_stage1.py \
+  --probe --max-steps 2 --gradient-accumulation-steps 4 \
+  --qpos-encoder-init neutral \
+  --output-dir /llm/models/HOST/validation/my_stage1_probe
+
+# Experimental long-run entry point; manual execution only:
+bash policy_training/scripts/run_robotwin_xpu_stage1.sh
+```
+
+The wrapper sets the file-descriptor limit (the container's 1024 default is insufficient).
+It defaults to 500 optimizer steps with four-way accumulation, saving every 100 steps under
+`/llm/models/HOST/robotwin_stage1`. Measured steps take approximately 21 seconds: roughly three
+hours total, with around 80–90 GB for five full checkpoints and sufficient host RAM for offload.
+Append CLI arguments to override output directory, total steps or save interval. Existing output
+directories are never overwritten.
+
+Each `step_N/` contains `config.yaml`, `checkpoints/weights/step_NNNNNN.pt`, optimizer/RNG/sampler
+state in `training_state.pt`, and a final `complete.json` marker. Resume trusted local state with
+`--resume /path/to/step_N --output-dir /new/path --max-steps M`; keep data, model, learning rate,
+offload, accumulation, initialization and safety-limit settings unchanged. `M` is the overall target step.
+
+Verified after neutral initialization: 10 consecutive updates with four-way accumulation
+(40 microbatches), step losses `3.63–7.12`, maximum weighted microbatch action loss `9.26`,
+peak allocated 18.62 GiB / reserved 19.01 GiB. All 57344 weights in the 14 effective qpos input
+columns become nonzero, while the six padded columns remain zero. A strict reload resumes step 11
+with loss `3.42`; 23 regression tests pass. Reports live under
+`/llm/models/HOST/validation/stage1_neutral_10steps/` and `stage1_neutral_resume/`.
+`passed` covers execution and short-run loss safety only, not convergence or policy quality.
+The 500-step run has not been started.
+
+`scripts/diagnose_robotwin_xpu_actions.py` records fixed samples/RNG and per-layer values.
+Use `--neutral-qpos-encoder` for neutral-encoder ablation or `--replay /path/to/case_1.pt`
+for precision/backend/input ablations; always supply a fresh `--output-dir`.
 
 Step 1: set the Wan model directory first (optional, default `./checkpoints`):
 

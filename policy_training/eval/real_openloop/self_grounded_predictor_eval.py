@@ -18,7 +18,7 @@ import os.path as osp
 import sys
 import textwrap
 from concurrent.futures import Future, ThreadPoolExecutor
-from typing import Optional
+from typing import Optional, Sequence
 
 import numpy as np
 import torch
@@ -42,6 +42,8 @@ from action_utils import (
     relative_to_absolute,
 )
 from self_grounded_prediction.datasets.custom.mydatasets import CustomDataset
+from self_grounded_prediction.models.wan22.helpers.loader import load_wan22_text_encoder
+from self_grounded_prediction.utils.pytorch_utils import resolve_torch_device
 from self_grounded_prediction.utils.video_io import save_mp4
 from scipy.spatial.transform import Rotation as _SciRotation
 from action_viz import save_action_plot
@@ -96,7 +98,8 @@ class SelfGroundedPredictorEval:
         diffusion_steps: int = 20,
         use_task_video: bool = True,
         use_task_description: bool = True,
-        device: str = "cuda",
+        device: str = "auto",
+        text_device: Optional[str] = None,
         remove_static_frames: bool = False,
         static_rot_threshold: float = 0.01,
         static_trans_threshold: float = 0.01,
@@ -113,9 +116,11 @@ class SelfGroundedPredictorEval:
             use_task_video: If True, task_video must be provided; if False, run without.
             use_task_description: If True (and use_task_video=True), load text embedding;
                                  if False, zero out context (tv_only mode).
-            device: CUDA device.
+            device: Torch device (for example, "xpu:0", "cuda:0", "cpu", or "auto").
+            text_device: Optional separate device for the UMT5 text encoder
+                         (for example, "xpu:1" or "cpu"); defaults to `device`.
         """
-        self.device = device
+        self.device = str(resolve_torch_device(device))
         self.diffusion_steps = diffusion_steps
         self.views = views
         self.use_task_video = use_task_video
@@ -214,13 +219,28 @@ class SelfGroundedPredictorEval:
         # ---- Build model ----
         # Override load_text_encoder=true for eval (training uses false to save memory)
         model_cfg = OmegaConf.to_container(cfg.model, resolve=True)
-        model_cfg["load_text_encoder"] = True
+        separate_text_device = (
+            text_device is not None
+            and str(resolve_torch_device(text_device)) != self.device
+        )
+        model_cfg["load_text_encoder"] = not separate_text_device
         logger.info("[SelfGroundedPredictorEval] Building model (load_text_encoder=True for eval)...")
         self.model = instantiate(
             model_cfg,
             model_dtype=torch.bfloat16,
-            device=device,
+            device=self.device,
         )
+        if separate_text_device:
+            text_device = str(resolve_torch_device(text_device))
+            logger.info("[SelfGroundedPredictorEval] Loading text encoder on %s", text_device)
+            self.model.text_encoder, self.model.tokenizer = load_wan22_text_encoder(
+                device=text_device,
+                model_id=model_cfg["model_id"],
+                tokenizer_model_id=model_cfg["tokenizer_model_id"],
+                tokenizer_max_len=model_cfg.get("tokenizer_max_len", 512),
+                redirect_common_files=model_cfg.get("redirect_common_files", True),
+            )
+            self.model.text_encoder.eval()
 
         # ---- Load checkpoint weights ----
         ckpt_path = self._find_checkpoint(checkpoint_dir, checkpoint_step)
@@ -442,6 +462,69 @@ class SelfGroundedPredictorEval:
                     json_path,
                 )
 
+    def set_task_video_frames(
+        self,
+        frames_by_view: dict[str, Sequence[np.ndarray | Image.Image]],
+    ):
+        """Set a task video from decoded RGB frames keyed by configured view."""
+        if self.remove_static_frames:
+            raise ValueError(
+                "Static-frame filtering requires episode action JSON; "
+                "it is not available when setting task video from frames."
+            )
+
+        expected_views = set(self.views)
+        actual_views = set(frames_by_view)
+        if actual_views != expected_views:
+            raise ValueError(
+                f"Task-video views must match configured views {self.views}; "
+                f"got {sorted(actual_views)}"
+            )
+
+        view_frames = []
+        frame_count = None
+        w_t, h_t = self.image_target_size
+        for view in self.views:
+            frames = frames_by_view[view]
+            if len(frames) == 0:
+                raise ValueError(f"Task video view '{view}' contains no frames.")
+            if frame_count is None:
+                frame_count = len(frames)
+            elif len(frames) != frame_count:
+                raise ValueError(
+                    f"Frame count mismatch: view '{view}' has {len(frames)} "
+                    f"frames but expected {frame_count}"
+                )
+
+            resized_frames = []
+            for index, frame in enumerate(frames):
+                if isinstance(frame, Image.Image):
+                    image = frame.convert("RGB")
+                elif isinstance(frame, np.ndarray):
+                    if frame.dtype != np.uint8 or frame.ndim != 3 or frame.shape[2] != 3:
+                        raise ValueError(
+                            f"Frame {index} for view '{view}' must be uint8 RGB [H, W, 3], "
+                            f"got dtype={frame.dtype}, shape={frame.shape}"
+                        )
+                    image = Image.fromarray(frame)
+                else:
+                    raise TypeError(
+                        f"Frame {index} for view '{view}' must be a NumPy array or PIL image, "
+                        f"got {type(frame).__name__}"
+                    )
+                resized_frames.append(image.resize((w_t, h_t), Image.BILINEAR))
+            view_frames.append(resized_frames)
+
+        self.reset()
+        self._task_frames = view_frames
+        self.task_total_frames = frame_count
+        self.task_video_loaded = True
+        self.predicted_task_frame_idx = None
+        logger.info(
+            "[set_task_video_frames] Loaded %d frames x %d views from arrays",
+            frame_count, len(self.views),
+        )
+
     def _get_task_video_window(self, max_frames: int) -> Optional[torch.Tensor]:
         """Sample a window from loaded task video and build tensor.
 
@@ -653,6 +736,10 @@ class SelfGroundedPredictorEval:
             2.0 * (flat - self.j_nm) / self.j_nd - 1.0,
             -1.0, 1.0,
         )
+        if bool(getattr(self.config.data.train, "pad_to_model_dims", False)):
+            if len(normed) > self.proprio_dim:
+                raise ValueError("Joint state is larger than configured proprio dimension")
+            normed = np.pad(normed, (0, self.proprio_dim - len(normed)))
         return torch.from_numpy(normed).float().unsqueeze(0)  # [1, D_joint]
 
     # ------------------------------------------------------------------

@@ -1,0 +1,279 @@
+"""Single-XPU Stage 1 qpos transfer using HOST's existing staged-freeze policy."""
+from __future__ import annotations
+
+import argparse
+from contextlib import nullcontext
+import gc
+import hashlib
+import json
+import logging
+import os
+from pathlib import Path
+import random
+import resource
+import time
+
+import _ensure_project_src
+
+_ensure_project_src.ensure()
+
+from hydra.utils import instantiate
+import numpy as np
+from omegaconf import OmegaConf
+import torch
+
+from prepare_robotwin_xpu_data import write_json
+from validate_robotwin_xpu import build_config, load_released_weights
+from self_grounded_prediction.datasets.custom.mydatasets import CustomCollator
+from self_grounded_prediction.trainer import Wan22Trainer
+from self_grounded_prediction.utils.pytorch_utils import resolve_torch_device
+
+logger = logging.getLogger(__name__)
+
+
+def build_training_config(args):
+    config = build_config(args.model_root.resolve(), 10)
+    config.data = OmegaConf.load(args.data_dir / "data_config.yaml").data
+    config.model.mot_checkpoint_mixed_attn = True
+    config.model.video_dit_config.use_gradient_checkpointing = True
+    config.model.action_dit_config.use_gradient_checkpointing = True
+    config.device = args.device
+    config.stage = 1
+    config.learning_rate = args.learning_rate
+    config.max_steps = args.max_steps
+    config.gradient_accumulation_steps = args.gradient_accumulation_steps
+    config.batch_size = 1
+    config.activation_offload = args.activation_offload
+    config.qpos_encoder_init = args.qpos_encoder_init
+    config.max_action_loss = args.max_action_loss
+    config.mixed_precision = "bf16"
+    config.seed = args.seed
+    config.output_dir = str(args.output_dir.resolve())
+    return config
+
+
+def initialize_qpos_encoder(model, mode: str, *, resuming: bool) -> None:
+    if mode not in ("released", "neutral"):
+        raise ValueError(f"Unknown qpos encoder initialization: {mode}")
+    if resuming or mode == "released":
+        return
+    encoder = model.proprio_encoder
+    if not isinstance(encoder, torch.nn.Linear) or encoder.in_features != 20:
+        raise ValueError("Neutral qpos initialization requires the 20-input linear proprio encoder")
+    # The pretrained input columns encode end-effector pose, not qpos. Keep the
+    # neutral-state bias while learning the new input semantics from real qpos.
+    with torch.no_grad():
+        encoder.weight.zero_()
+    logger.info("Initialized qpos encoder weights to zero; preserved bias and trainable real-qpos input")
+
+
+def save_training_checkpoint(model, optimizer, config, step, sampler_state, output):
+    output.mkdir()
+    OmegaConf.save(config, output / "config.yaml")
+    weights = output / "checkpoints" / "weights"
+    weights.mkdir(parents=True)
+    checkpoint = weights / f"step_{step:06d}.pt"
+    temporary = checkpoint.with_suffix(".pt.tmp")
+    model.save_checkpoint(temporary, step=step)
+    temporary.replace(checkpoint)
+    state = {
+        "optimizer": optimizer.state_dict(), "step": step, "sampler": sampler_state,
+        "torch_rng": torch.get_rng_state(), "xpu_rng": torch.xpu.get_rng_state(model.device),
+        "python_rng": random.getstate(), "numpy_rng": np.random.get_state(),
+    }
+    temporary = output / "training_state.pt.tmp"
+    torch.save(state, temporary)
+    temporary.replace(output / "training_state.pt")
+    write_json(output / "complete.json", {"stage": 1, "step": step})
+    logger.info("Saved model/config/resumable state: %s", output)
+
+
+def train(args):
+    if args.max_steps < 1 or args.gradient_accumulation_steps < 1 or args.save_every < 1:
+        raise ValueError("Steps, accumulation and save interval must be positive")
+    if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
+        raise ValueError("Learning rate must be finite and positive")
+    if not np.isfinite(args.max_action_loss) or args.max_action_loss <= 0:
+        raise ValueError("max_action_loss must be finite and positive")
+    if args.probe and args.max_steps * args.gradient_accumulation_steps > 10:
+        raise ValueError("Probe is limited to 10 forward/backward microbatches")
+    if resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 4096:
+        raise RuntimeError("Raise this shell's file limit first: ulimit -n 65536")
+    if args.output_dir.exists():
+        raise FileExistsError(f"Use a new output directory: {args.output_dir}")
+    report_path = args.data_dir / "data_validation_report.json"
+    data_report = json.loads(report_path.read_text())
+    if data_report["status"] != "passed" or data_report["data_config_sha256"] != hashlib.sha256(
+        (args.data_dir / "data_config.yaml").read_bytes()
+    ).hexdigest():
+        raise ValueError("Run validate_robotwin_xpu_data.py successfully before training")
+    model_root = args.model_root.resolve()
+    for key, value in {
+        "DIFFSYNTH_MODEL_BASE_PATH": str(model_root / "diffsynth"),
+        "DIFFSYNTH_SKIP_DOWNLOAD": "true", "HF_HUB_OFFLINE": "1",
+        "HF_HOME": str(model_root / ".cache/huggingface"),
+        "TORCH_HOME": str(model_root / ".cache/torch"), "XFORMERS_DISABLED": "1",
+    }.items():
+        os.environ[key] = value
+    torch.hub.set_dir(str(model_root / ".cache/torch/hub"))
+    device = resolve_torch_device(args.device)
+    if device.type != "xpu":
+        raise ValueError("Stage 1 entry point requires XPU")
+    torch.xpu.set_device(device)
+    random.seed(args.seed)
+    np.random.seed(args.seed)
+    torch.manual_seed(args.seed)
+    torch.xpu.manual_seed_all(args.seed)
+    config = build_training_config(args)
+    args.output_dir.mkdir(parents=True)
+    OmegaConf.save(config, args.output_dir / "config.yaml")
+    dataset = instantiate(config.data.train)
+    model = instantiate(config.model, device=str(device), model_dtype=torch.bfloat16)
+    if args.resume:
+        completion = json.loads((args.resume / "complete.json").read_text())
+        checkpoint = args.resume / "checkpoints" / "weights" / f"step_{completion['step']:06d}.pt"
+    else:
+        checkpoint = model_root / "released/HOST/model.pt"
+    load_released_weights(model, checkpoint)
+    initialize_qpos_encoder(model, args.qpos_encoder_init, resuming=args.resume is not None)
+    Wan22Trainer._apply_stage_train_mode(model, 1)
+    parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
+    trainable = sum(parameter.numel() for parameter in parameters)
+    logger.info("Stage 1 trainable parameters: %d; transformer blocks and visual encoder frozen", trainable)
+    optimizer = torch.optim.AdamW(parameters, lr=args.learning_rate, weight_decay=0.01, betas=(0.9, 0.95), foreach=False)
+    collator = CustomCollator(512)
+    order, cursor, start_step = list(range(len(dataset))), 0, 0
+    random.shuffle(order)
+    if args.resume:
+        if not (args.resume / "complete.json").is_file():
+            raise ValueError(f"Incomplete checkpoint: {args.resume}")
+        previous = OmegaConf.load(args.resume / "config.yaml")
+        previous_values = OmegaConf.to_container(previous, resolve=True)
+        current_values = OmegaConf.to_container(config, resolve=True)
+        for field in (
+            "data", "model", "gradient_accumulation_steps", "learning_rate", "activation_offload",
+            "qpos_encoder_init", "max_action_loss",
+        ):
+            if previous_values[field] != current_values[field]:
+                raise ValueError(f"Resume configuration mismatch: {field}")
+        state = torch.load(args.resume / "training_state.pt", map_location="cpu", weights_only=False)
+        optimizer.load_state_dict(state["optimizer"])
+        start_step = int(state["step"])
+        order, cursor = state["sampler"]["order"], state["sampler"]["cursor"]
+        torch.set_rng_state(state["torch_rng"])
+        torch.xpu.set_rng_state(state["xpu_rng"], device)
+        random.setstate(state["python_rng"])
+        np.random.set_state(state["numpy_rng"])
+        del state
+    if start_step >= args.max_steps:
+        raise ValueError("max_steps must exceed the resumed step")
+    gc.collect()
+    torch.xpu.empty_cache()
+    torch.xpu.reset_peak_memory_stats(device)
+    # Track one action-output tensor to prove the optimizer actually updated bf16 weights.
+    tracked = model.action_expert.head.weight
+    before = tracked.detach().cpu().clone()
+    proprio_before = model.proprio_encoder.weight.detach().cpu().clone()
+    metrics_path = args.output_dir / "metrics.jsonl"
+    start = time.monotonic()
+    max_observed_action_loss = 0.0
+    observed_losses = []
+    for step in range(start_step + 1, args.max_steps + 1):
+        step_start = time.monotonic()
+        optimizer.zero_grad(set_to_none=True)
+        step_loss = 0.0
+        max_action_loss = 0.0
+        proprio_grad_max = 0.0
+        for _ in range(args.gradient_accumulation_steps):
+            if cursor == len(order):
+                random.shuffle(order)
+                cursor = 0
+            sample = collator([dataset._get_single_item(order[cursor])])
+            cursor += 1
+            offload = torch.autograd.graph.save_on_cpu(
+                pin_memory=False, device_type="xpu"
+            ) if args.activation_offload else nullcontext()
+            with offload:
+                with torch.autocast(device_type="xpu", dtype=torch.bfloat16):
+                    loss, losses = model.training_loss(sample)
+                if not torch.isfinite(loss):
+                    raise FloatingPointError(f"Non-finite training loss at step {step}")
+                action_loss = float(losses["loss_action"])
+                if not np.isfinite(action_loss) or action_loss > args.max_action_loss:
+                    raise FloatingPointError(
+                        f"Action loss {action_loss} exceeds safety limit {args.max_action_loss} "
+                        f"at step {step}; stopped before optimizer update. Investigate before long training."
+                    )
+                max_action_loss = max(max_action_loss, action_loss)
+                (loss / args.gradient_accumulation_steps).backward()
+                proprio_grad = model.proprio_encoder.weight.grad
+                if proprio_grad is None or not torch.isfinite(proprio_grad).all():
+                    raise FloatingPointError(f"Missing/non-finite qpos encoder gradient at step {step}")
+                proprio_grad_max = max(proprio_grad_max, proprio_grad.detach().abs().amax().item())
+            step_loss += loss.detach().float().item() / args.gradient_accumulation_steps
+            del sample, loss
+        norm = torch.nn.utils.clip_grad_norm_(parameters, 1.0, error_if_nonfinite=True)
+        optimizer.step()
+        torch.xpu.synchronize(device)
+        metrics = {
+            "step": step, "loss": step_loss, "grad_norm": float(norm),
+            "seconds": time.monotonic() - step_start,
+            "peak_allocated_gib": torch.xpu.max_memory_allocated(device) / 2**30,
+            "peak_reserved_gib": torch.xpu.max_memory_reserved(device) / 2**30,
+            "last_microbatch_losses": {key: value for key, value in losses.items() if key.startswith("loss_")},
+            "max_microbatch_action_loss": max_action_loss, "proprio_grad_absmax": proprio_grad_max,
+        }
+        with metrics_path.open("a") as stream:
+            stream.write(json.dumps(metrics, allow_nan=False) + "\n")
+        observed_losses.append(step_loss)
+        max_observed_action_loss = max(max_observed_action_loss, max_action_loss)
+        logger.info("Stage 1: %s", metrics)
+        if not args.probe and (step % args.save_every == 0 or step == args.max_steps):
+            save_training_checkpoint(
+                model, optimizer, config, step, {"order": order, "cursor": cursor},
+                args.output_dir / f"step_{step}",
+            )
+    updated = not torch.equal(before, tracked.detach().cpu())
+    if not updated:
+        raise RuntimeError("Action output weights did not change; training update verification failed")
+    proprio_updated = not torch.equal(proprio_before, model.proprio_encoder.weight.detach().cpu())
+    if not proprio_updated:
+        raise RuntimeError("Qpos encoder weights did not change; real-qpos learning verification failed")
+    report = {
+        "status": "passed", "scope": "stage1_optimizer_probe" if args.probe else "stage1_training",
+        "steps": args.max_steps - start_step, "trainable_parameters": trainable,
+        "action_head_updated": updated, "seconds": time.monotonic() - start,
+        "convergence": "not_evaluated",
+        "qpos_encoder_init": args.qpos_encoder_init, "qpos_encoder_updated": proprio_updated,
+        "max_microbatch_action_loss": max_observed_action_loss,
+        "step_loss_range": [min(observed_losses), max(observed_losses)],
+        "last_step": metrics,
+    }
+    write_json(args.output_dir / "training_report.json", report)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, default=Path("/llm/datasets/HOST/robotwin_prepared"))
+    parser.add_argument("--model-root", type=Path, default=Path("/llm/models/HOST"))
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--device", default="xpu:0")
+    parser.add_argument("--max-steps", type=int, default=2)
+    parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
+    parser.add_argument("--save-every", type=int, default=100)
+    parser.add_argument("--learning-rate", type=float, default=1e-5)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--resume", type=Path, help="Local trusted Stage 1 step directory, including training_state.pt")
+    parser.add_argument("--probe", action="store_true", help="Up to 10 microbatches, without large checkpoint writes")
+    parser.add_argument("--activation-offload", action=argparse.BooleanOptionalAction, default=True,
+                        help="Offload tensors saved for backward to CPU to fit a B60")
+    parser.add_argument("--qpos-encoder-init", choices=["released", "neutral"], default="released",
+                        help="Explicit new-run initialization; resume always preserves learned weights")
+    parser.add_argument("--max-action-loss", type=float, default=1e4,
+                        help="Abort before update if a microbatch's weighted action loss exceeds this safety limit")
+    train(parser.parse_args())
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    main()

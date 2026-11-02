@@ -14,6 +14,7 @@ from omegaconf import OmegaConf
 from .trainer import Wan22Trainer
 from .utils.logging_config import get_logger, setup_logging
 from .utils.video_io import save_mp4
+from .utils.pytorch_utils import resolve_torch_device
 from .utils import misc
 
 logger = get_logger(__name__)
@@ -237,18 +238,6 @@ def build_datasets(data_cfg: DictConfig):
     return train_ds, val_ds, extra_val_datasets
 
 
-def _resolve_train_device() -> str:
-    if not torch.cuda.is_available():
-        return "cpu"
-    device_count = torch.cuda.device_count()
-    if device_count <= 1:
-        return "cuda:0"
-    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
-    if local_rank < 0 or local_rank >= device_count:
-        return "cuda:0"
-    return f"cuda:{local_rank}"
-
-
 def run_training(cfg: DictConfig):
     setup_logging(
         log_level=logging.INFO,
@@ -268,10 +257,10 @@ def run_training(cfg: DictConfig):
         logger.info("\n%s", OmegaConf.to_yaml(cfg, resolve=True))
         logger.info("=" * 80)
 
-    model_device = _resolve_train_device()
+    model_device = resolve_torch_device(str(cfg.get("device", "auto")))
     mixed_precision = _normalize_mixed_precision(cfg.mixed_precision)
     model_dtype = _mixed_precision_to_model_dtype(mixed_precision)
-    model = instantiate(cfg.model, model_dtype=model_dtype, device=model_device)
+    model = instantiate(cfg.model, model_dtype=model_dtype, device=str(model_device))
 
     # task_video/text drop is now handled at dataset side (per-sample),
     # no longer synced to model.
@@ -293,7 +282,8 @@ def run_inference(cfg: DictConfig):
     mixed_precision = _normalize_mixed_precision(cfg.mixed_precision)
     model_dtype = _mixed_precision_to_model_dtype(mixed_precision)
 
-    model = instantiate(cfg.model, model_dtype=model_dtype, device=str(inference_cfg.device))
+    model_device = resolve_torch_device(str(inference_cfg.get("device", "auto")))
+    model = instantiate(cfg.model, model_dtype=model_dtype, device=str(model_device))
     checkpoint_path = inference_cfg.get("checkpoint_path")
     if checkpoint_path:
         ckpt = Path(checkpoint_path)

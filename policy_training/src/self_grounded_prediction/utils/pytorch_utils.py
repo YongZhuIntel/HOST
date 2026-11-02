@@ -8,6 +8,23 @@ import torch.distributed as dist
 import numpy as np
 
 
+def resolve_torch_device(device: str | torch.device = "auto") -> torch.device:
+    """Resolve an explicit Torch device or choose the first available accelerator."""
+    if str(device) != "auto":
+        return torch.device(device)
+
+    local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+    for backend_name in ("xpu", "cuda"):
+        backend = getattr(torch, backend_name, None)
+        if backend is None or not backend.is_available():
+            continue
+        device_count = backend.device_count()
+        if device_count > 0:
+            index = local_rank if 0 <= local_rank < device_count else 0
+            return torch.device(backend_name, index)
+    return torch.device("cpu")
+
+
 def _resolve_global_rank() -> int:
     if torch.distributed.is_available() and torch.distributed.is_initialized():
         return int(torch.distributed.get_rank())
@@ -28,6 +45,9 @@ def set_global_seed(seed: int, get_worker_init_fn: bool = False) -> Optional[Cal
     random.seed(process_seed)
     np.random.seed(process_seed)
     torch.manual_seed(process_seed)
+    xpu = getattr(torch, "xpu", None)
+    if xpu is not None and xpu.is_available():
+        xpu.manual_seed_all(process_seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(process_seed)
 

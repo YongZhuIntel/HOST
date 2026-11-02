@@ -492,8 +492,20 @@ class Wan22Trainer:
 
         model = self.accelerator.unwrap_model(self.model)
 
-        # Reset to standard dit-only-train baseline (unfreezes all of dit + encoders).
-        self._apply_dit_only_train_mode(model)
+        self._apply_stage_train_mode(model, stage)
+
+        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        total = sum(p.numel() for p in model.parameters())
+        logger.info(
+            "Staged unfreeze: entering stage %d at step %d — %d / %d params trainable (%.1f%%)",
+            stage, step, trainable, total, 100.0 * trainable / total,
+        )
+
+    @staticmethod
+    def _apply_stage_train_mode(model, stage: int):
+        if stage not in (1, 2, 3):
+            raise ValueError(f"Unknown unfreeze stage: {stage}")
+        Wan22Trainer._apply_dit_only_train_mode(model)
 
         if stage == 1:
             # Freeze action DiT transformer blocks (keep action_encoder, head,
@@ -517,13 +529,6 @@ class Wan22Trainer:
                 ve.requires_grad_(False)
                 ve.eval()
         # stage 3: _apply_dit_only_train_mode already unfroze everything.
-
-        trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-        total = sum(p.numel() for p in model.parameters())
-        logger.info(
-            "Staged unfreeze: entering stage %d at step %d — %d / %d params trainable (%.1f%%)",
-            stage, step, trainable, total, 100.0 * trainable / total,
-        )
 
     @staticmethod
     def _to_batched_eval_sample(sample):

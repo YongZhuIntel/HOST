@@ -9,15 +9,11 @@ import torch
 import numpy as np
 import logging
 import traceback
-import decord
 from typing import List, Union
 from torch.utils.data import Dataset
 from PIL import Image, ImageFilter
 import torchvision.transforms.functional as TF
 import sys
-
-# Set decord bridge to native for better performance
-decord.bridge.set_bridge('native')
 
 # Import view configuration for JSON mode
 from .view_config import DATASET_INSTRUCTION_FILENAME
@@ -311,6 +307,12 @@ class CustomDataset(Dataset):
             logging.warning(f"Failed to parse num_view_probs='{args.num_view_probs}': {e}. Defaulting to {{1: 1.0}}")
             self.num_view_probs = {1: 1.0}
         self.skip_no_action = getattr(args, "skip_no_action", False)
+        self.pad_to_model_dims = bool(getattr(args, "pad_to_model_dims", False))
+        self.min_episode_seconds = float(
+            getattr(args, "min_episode_seconds", MIN_PHYSICAL_SECONDS_THRESHOLD)
+        )
+        if not np.isfinite(self.min_episode_seconds) or self.min_episode_seconds < 0:
+            raise ValueError("min_episode_seconds must be finite and non-negative")
 
         # Progress alignment args
         self.progress_bins = PROGRESS_BINS
@@ -474,6 +476,9 @@ class CustomDataset(Dataset):
             results = []
 
             if is_video:
+                import decord
+                decord.bridge.set_bridge("native")
+
                 # All are video frames from the same video
                 path_info = first_path[8:]  # Remove "video://"
                 video_path = path_info.split('::')[0]
@@ -1191,7 +1196,7 @@ class CustomDataset(Dataset):
         # Filter: Check if sample has enough frames based on physical time
         # Get dataset FPS, default to 10 if not found
         dataset_fps = self.dataset_fps.get(dataset_name, 10)
-        required_frames = dataset_fps * MIN_PHYSICAL_SECONDS_THRESHOLD
+        required_frames = max(2, int(np.ceil(dataset_fps * self.min_episode_seconds)))
 
         if len(primary_paths) < required_frames:
             raise SilentFilterError(f"Insufficient frames: {len(primary_paths)} < {required_frames}")
@@ -3172,6 +3177,27 @@ class CustomDataset(Dataset):
             )
             proprio = torch.zeros(1, 14, dtype=torch.float32)  # [1, joint_dim]
 
+        action_dim_mask = None
+        if self.pad_to_model_dims:
+            if action_final is None or proprio is None:
+                raise ValueError("pad_to_model_dims requires actions and proprio")
+            output_dim = int(self.args.processor["action_output_dim"])
+            proprio_dim = int(self.args.processor["proprio_output_dim"])
+            raw_dim = action_final.shape[-1] - 2
+            if output_dim < raw_dim + 2 or proprio_dim < proprio.shape[-1]:
+                raise ValueError("Model dimensions are smaller than the dataset dimensions")
+            action_dim_mask = torch.zeros(output_dim, dtype=torch.bool)
+            action_dim_mask[:raw_dim] = True
+            action_dim_mask[-2:] = True
+            action_final = torch.cat([
+                action_final[:, :raw_dim],
+                action_final.new_zeros(action_final.shape[0], output_dim - raw_dim - 2),
+                action_final[:, -2:],
+            ], dim=-1)
+            proprio = torch.cat([
+                proprio, proprio.new_zeros(*proprio.shape[:-1], proprio_dim - proprio.shape[-1]),
+            ], dim=-1)
+
         # Per-sample text drop (only when task_video is present, same logic as model-side)
         if not task_video_dropped and random.random() < self.task_text_drop_prob:
             context = torch.zeros_like(context)
@@ -3199,6 +3225,8 @@ class CustomDataset(Dataset):
                 dtype=torch.float32,
             ),  # [2]: [start, end] in [0, 1]
         }
+        if action_dim_mask is not None:
+            sample_dict["action_dim_mask"] = action_dim_mask
         if not drop_task_video and task_video is not None:
             sample_dict["task_video_start"] = task_video_start   # int, visualization only
             sample_dict["task_video_end"]   = task_video_end     # int (exclusive), visualization only

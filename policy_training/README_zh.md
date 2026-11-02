@@ -59,9 +59,218 @@ pip install -e . --no-deps
 仓库内训练/评测脚本也会通过 `scripts/_ensure_project_src.py` 直接将 `src/` 加入
 `sys.path`。
 
+训练和文本 embedding 预计算的 `device` 默认值为 `auto`，按 XPU、CUDA、CPU 的顺序选择；
+也可通过 Hydra 覆盖为 `device=xpu:0` 或 `device=xpu:1`。现有 `environment.yml` 含 CUDA/
+NVIDIA 专用依赖，不应直接用于 XPU；XPU 部署应使用目标容器中的 Intel XPU PyTorch 环境。
+
+### RoboTwin 闭环 WebSocket
+
+在 `test-image_zy_b8.1_conda` 容器内启动服务，要求 `HOST_Policy` 环境已安装 HOST 依赖，
+且 checkpoint 是 RoboTwin 关节空间微调输出（目录内有 `config.yaml` 和
+`checkpoints/weights/step_*.pt`；发布的原始 `model.pt` 尚不能直接用作此评测 checkpoint）：
+
+```bash
+cd /llm/zhuyong/vla/HOST
+export HOST_CHECKPOINT_DIR=/llm/models/HOST/robotwin
+export HOST_DATASET_NAME=robotwin_aloha_joint
+export HOST_ROBOTWIN_VIEWS=head_camera,wrist_camera
+bash host_robotwin_server.sh
+```
+
+另一个终端在同一容器的 RoboTwin 目录启动评测（默认使用 click_bell 的第 3 条专家视频）：
+
+```bash
+cd /llm/zhuyong/RoboTwin
+bash host_vla_eval.sh test_num 1 demo_task click_bell demo_episode 3
+```
+
+服务端由 `HOST_Policy` conda 环境运行；仿真客户端由 `robotwin_test` 环境运行。
+`HOST_DATASET_NAME`、`HOST_ROBOTWIN_VIEWS` 必须与微调 checkpoint 的数据集配置一致；
+可用 `HOST_ROBOTWIN_PORT` 和 `HOST_SERVER_HOST` 配置端口与服务地址。当前 RoboTwin 专家
+HDF5 中的 `head_camera`、`left_camera`、`right_camera` 由客户端解码，通过 msgpack 发送帧数组；
+服务端和在线观测采用相同的双视角布局（头部一路，左右腕部横向拼接一路），不在 XPU 进程中
+加载 decord。可通过 `demo_hdf5 /绝对路径/episode3.hdf5` 覆盖演示文件。
+评测输入和输出固定为 14 维绝对 qpos，不调用依赖 CUDA/cuRobo 的末端位姿规划。
+checkpoint 的 `joint_keys`、`action_keys` 必须均为
+`["left_arm", "left_gripper", "right_arm", "right_gripper"]`，维度依次为 `[6,1,6,1]`，
+且关闭 `use_6d_rotation` 和 `use_relative_action`；服务端会拒绝末端位姿 checkpoint，
+即使反归一化输出同样为 14 维也不允许作为 qpos 执行。
+
 ## 模型准备
 
 以下步骤在训练和推理前都需要完成。
+
+RoboTwin XPU 部署所需的发布权重和 Wan/视觉编码器缓存可由新环境中的脚本下载
+（脚本只负责下载，不会自动转换 HOST checkpoint）：
+
+```bash
+conda activate HOST_Policy
+bash scripts/download_robotwin_xpu_models.sh /llm/models/HOST
+```
+
+当前发布的 `model.pt` 还需整理为评测器要求的 checkpoint 目录；部署配置中的 DINOv2 /
+SigLIP 内部路径也需清空或替换为本地路径，脚本末尾会打印相应环境变量和配置说明。
+DiffSynth 转换版 T5/VAE 通过 ModelScope 下载，以绕过 Hugging Face 镜像对该仓库返回的 401。
+
+### 发布权重 XPU 验收（不执行机器人动作）
+
+在 `test-image_zy_b8.1_conda` 容器内运行，脚本不会下载模型或修改发布权重：
+
+```bash
+cd /llm/zhuyong/vla/HOST
+conda run --no-capture-output -n HOST_Policy \
+  python policy_training/scripts/validate_robotwin_xpu.py \
+  --model-root /llm/models/HOST \
+  --device xpu:0 --text-device xpu:1 \
+  --steps 20 --progress-steps 10 --task-video-frames 21 \
+  --output-dir /llm/models/HOST/validation/xpu_full
+```
+
+脚本合并官方训练 task `real_joint_2cam_224_1e-4_pac_headwise_ncp_ve` 的 headwise
+门控覆盖项，而不是直接使用底层模型 YAML 的 value_headwise 默认值；严格匹配全部权重键。
+发布 checkpoint 已包含两个 DiT 的完整权重，因此此验收无需先生成 ActionDiT backbone。
+T5 在第二张卡编码后释放，HOST、VAE 和视觉编码器在第一张卡运行；DINOv2 使用官方
+`XFORMERS_DISABLED=1` 开关走 PyTorch SDPA，避免调用 CUDA xFormers。
+
+2026-10-30 容器实测：Torch 2.10.0+xpu，2 张 B60，输入为假图像和 20 维假状态，
+文本使用真实 T5 编码。完整 20+10 步、21 帧演示窗口通过：动作 `[24,22]`、进度 `[2]`，
+以及 5 张 224×448 预测帧；推理 13.54 秒，峰值 allocated 18.26 GiB（reserved 18.89 GiB）。
+输出保存在指定目录的 `report.json`、`outputs.pt`、`predicted_*.png`。
+这验证了 P0 的真实权重 XPU 执行，不代表已通过 RoboTwin 闭环或具备任务成功率。
+更长的数据转换、下载、微调需另行准备脚本；不要将发布权重的末端位姿输出直接当关节动作。
+
+### RoboTwin 微调数据下载（手动执行）
+
+已选择 4 个训练任务：`adjust_bottle`、`lift_pot`、`press_stapler`、`stack_blocks_two`，
+各下载 aloha-agilex clean 50 条，共 200 回合、约 1.30 GiB 压缩数据。
+`click_bell` 保持留出，不进入此训练下载清单。
+
+在 **`test-image_zy_b8.1_conda` 容器的 `HOST_Policy` conda 环境**执行：
+
+```bash
+cd /llm/zhuyong/vla/HOST
+# 仅查看清单，不下载、不创建目录：
+conda run --no-capture-output -n HOST_Policy \
+  python policy_training/scripts/download_robotwin_xpu_data.py --dry-run
+
+# 实际下载，由用户手动执行：
+conda run --no-capture-output -n HOST_Policy \
+  python policy_training/scripts/download_robotwin_xpu_data.py \
+  --output-dir /llm/datasets/HOST/robotwin_raw
+```
+
+默认使用 `hf-mirror.com`（可通过 `HF_ENDPOINT` 覆盖），固定官方数据仓库版本，
+支持下载中断后原命令重跑；下载后检查文件大小和 SHA-256，全部通过才写入
+`download_manifest.json`。损坏下载可追加 `--force-download` 重新下载。
+只下载这 4 个压缩包，不下载其他本体、500 条随机化数据、仿真素材或模型。
+脚本**不解压、不转换、不训练**；完成后再执行后续 HOST 格式转换、DTW 标签生成和微调。
+下载耗时受网络影响，可能超过半小时；此任务未由助手启动。
+
+### RoboTwin 转换、DTW 与文本缓存
+
+在同一 **Docker 容器的 `HOST_Policy` 环境**执行（不是宿主机或 `robotwin_test`）：
+
+```bash
+cd /llm/zhuyong/vla/HOST
+conda run --no-capture-output -n HOST_Policy \
+  python policy_training/scripts/prepare_robotwin_xpu_data.py \
+  --output-dir /llm/datasets/HOST/robotwin_prepared
+conda run --no-capture-output -n HOST_Policy \
+  python policy_training/scripts/validate_robotwin_xpu_data.py \
+  --data-dir /llm/datasets/HOST/robotwin_prepared --encode-text --all-samples
+```
+
+转换直接读取校验通过的 ZIP 内 HDF5/JSON，不加载 pickle、不修改原始包，也不覆盖已有输出目录。
+可用 `--limit-episodes 4` 和新的输出目录快速试跑；完整转换默认 50 条/任务。
+按回合编号划分每任务前 45 条训练、后 5 条验证；归一化只统计训练集，任务演示 peer
+仅来自同任务、同 split。使用训练集中长度最接近中位数的回合作为 canonical reference，
+对训练/验证回合的标准化 14 维 qpos 做 exact DTW，生成单调 `[0,1]` 进度。
+
+默认按源 30 FPS 显式重采样至 24 FPS（`--source-fps` 可覆盖），索引记录在每回合
+`source.json`；`dataset_fps` 本身不执行此重采样。图像使用头相机和左右腕横拼双视角，
+每视角 224×224；指令选择 `seen[0]` 原文，并使用真实 T5 编码生成每回合 `instruction.pt`，
+不使用缺失文本的 dummy fallback。文本可单独重算/重新验收，去掉 `--encode-text` 则只验收。
+
+生成的 `data_config.yaml` 显式启用 `pad_to_model_dims: true`：
+14 维绝对 qpos 补零至 20 维，动作再追加 progress/valid 两维得到 `[24,22]`；
+`action_dim_mask` 只屏蔽中间 6 个补零通道，辅助两维仍参与损失。
+训练与推理的 proprio 补零行为一致。`min_episode_seconds: 0.5` 保留短回合；
+旧配置默认不补零、最短长度仍为 4 秒。
+
+2026-10-30 已实测：200 回合完成转换（约 79 秒），180/20 训练/验证，177 条独立指令
+完成真实 T5 编码；全部 200 个样本直接加载并 collate 通过，未使用随机重试。
+动作 `[1,24,22]`、proprio `[1,1,20]`、agent video `[1,3,5,448,224]`、
+task video `[1,3,21,448,224]`。验收报告为输出目录的 `data_validation_report.json`。
+这只表示数据可用于训练；Stage 1 的执行验收和当前损失异常见下节，尚未完成有效 qpos 微调或真实闭环。
+
+### RoboTwin Stage 1 微调（实验性，长任务手动执行）
+
+复用现有 staged-unfreeze 的 Stage 1：冻结视频/动作 transformer blocks 和视觉编码器，
+仅训练动作输入/输出、时间/文本 embedding 及 proprio/progress 模块，共 31,889,432 参数。
+使用单卡 `xpu:0`，T5 已缓存，不常驻训练卡；bf16、学习率 `1e-5`、梯度裁剪 1.0。
+不使用原 CUDA/DeepSpeed 启动脚本；此入口使用 PyTorch AdamW，并默认启用梯度检查点及
+CPU 激活卸载。容器默认 1024 个文件句柄不足，启动脚本将当前进程上限提高至 65536。
+
+**已定位并处理初始动作损失尖峰的一个触发因素**：qpos 虽补零到 20 维，
+却沿用末端位姿的预训练 `proprio_encoder` 列语义。逐层追踪发现视频动态交叉注意力
+放大后污染动作分支；同一异常输入在关闭 autocast、eval 或数学 SDPA 下仍异常。
+仅中性初始化 proprio 编码器权重（零权重、保留原偏置），不改变真实 qpos、图像、
+文本或 loss，四个固定样本总 loss 从约 `2.81 / 5.27e7 / 1.33 / 3.52e5`
+降至 `2.14 / 7.18 / 1.15 / 4.06`。这支持输入语义迁移是触发因素，但不代表已证明
+所有样本或长期训练都稳定。
+
+按用户确认增加显式 `--qpos-encoder-init neutral`：只在新训练开始时执行，
+恢复训练绝不重置已学习的权重。Python 入口默认 `released` 以保留旧行为；
+RoboTwin 启动脚本显式选择 `neutral`。不要恢复旧的异常训练 checkpoint；
+应从发布模型重新开始。真实 qpos 仍参与训练，编码器梯度/更新均需通过检查，
+不是永久把输入状态置零。
+
+新增 `--max-action-loss 10000` 安全上限：任一微批次的加权动作损失超过上限或非有限，
+立即报错并在本次优化器更新前停止，不裁剪预测、不静默跳过样本。此阈值是事故防护，
+不是收敛判据；不要为绕过异常而提高它。
+
+以下保留可复现命令，**正式训练超过半小时，只能由用户确认后手动执行**：
+
+```bash
+# 均在 test-image_zy_b8.1_conda 容器内，不在宿主机：
+source /root/miniforge3/etc/profile.d/conda.sh
+conda activate HOST_Policy
+cd /llm/zhuyong/vla/HOST
+
+# 短步执行验收；输出目录必须不存在：
+ulimit -n 65536
+python policy_training/scripts/train_robotwin_xpu_stage1.py \
+  --probe --max-steps 2 --gradient-accumulation-steps 4 \
+  --qpos-encoder-init neutral \
+  --output-dir /llm/models/HOST/validation/my_stage1_probe
+
+# 长训入口（实验性、仅手动执行）：500 次更新，每次累积 4 个 batch_size=1 样本
+bash policy_training/scripts/run_robotwin_xpu_stage1.sh
+```
+
+实测累积 4 次后的更新约 21 秒/步，500 步约 3 小时（非耗时保证），默认输出
+`/llm/models/HOST/robotwin_stage1`。每 100 步保留完整 checkpoint，500 步约需 80–90 GB
+磁盘空间；CPU 激活卸载也需要足够宿主内存。可在脚本后追加
+`--output-dir /new/path --max-steps N --save-every N` 覆盖默认值。
+
+每个 `step_N/` 内含 `config.yaml`、`checkpoints/weights/step_NNNNNN.pt`、
+`training_state.pt` 和完整写入后才生成的 `complete.json`。可用
+`--resume /path/to/step_N --output-dir /new/path --max-steps M` 恢复优化器、
+采样顺序和 CPU/XPU/Python/NumPy RNG；需保持数据/模型/学习率/累积/初始化/安全上限配置不变，
+`M` 是恢复后的总目标步数。只从本机可信 checkpoint 恢复训练状态。
+
+2026-10-30 已实测：中性初始化后连续 10 次更新（40 个微批次），总 loss 范围
+`3.63–7.12`、最大微批次动作 loss `9.26`，峰值 allocated 18.62 GiB /
+reserved 19.01 GiB。保存的编码器 14 个有效输入列共 57344 个权重均已学习为非零，
+6 个补零列仍为零。严格重新加载后恢复第 11 步通过，总 loss `3.42`；
+23 项回归通过。报告在容器
+`/llm/models/HOST/validation/stage1_neutral_10steps/training_report.json` 和
+`stage1_neutral_resume/`。`passed` 仅指执行和短步数值防护，
+**不表示损失已收敛、策略有效或闭环成功**；500 步长训未启动。
+
+诊断脚本 `scripts/diagnose_robotwin_xpu_actions.py` 可保存固定样本/RNG 和逐层数值。
+使用 `--neutral-qpos-encoder` 做中性初始化消融，或 `--replay /path/to/case_1.pt`
+比较精度/SDPA/输入条件消融；每次须指定新的 `--output-dir`。
 
 第一步：设置 Wan 模型目录（可选，默认 `./checkpoints`）：
 

@@ -25,6 +25,7 @@ eval_every: 50
 eval_num_inference_steps: 20
 
 # training
+device: auto
 gradient_accumulation_steps: 1
 mixed_precision: "bf16" # one of: [no, fp16, bf16]
 seed: 42

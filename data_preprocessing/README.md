@@ -8,6 +8,16 @@ produces `info_dtw.json`; see [`coupling/README.md`](../coupling/README.md).)
 
 ## 1. Task grouping
 
+For the RoboTwin XPU starter dataset, use
+[`prepare_robotwin_xpu_data.py`](../policy_training/scripts/prepare_robotwin_xpu_data.py)
+instead of the generic grouping workflow below. It directly reads verified official HDF5/JSON
+archives, produces head + combined-wrist RGB, absolute qpos, split-local task peers, training-only
+normalization and exact qpos-DTW progress. It does not require the visual alignment model.
+[`validate_robotwin_xpu_data.py`](../policy_training/scripts/validate_robotwin_xpu_data.py)
+generates real per-episode T5 caches and checks metadata, split isolation and dataset loading.
+See [RoboTwin preparation instructions](../policy_training/README.md#robotwin-conversion-dtw-and-text-caches)
+for Docker/conda commands and opt-in action-dimension padding.
+
 `build_task_dictionary.py` scans raw episode directories, groups them by task instruction, and
 `write_task_paths.py` writes the resulting `task_paths.json` (`{"same": [...]}`) into each episode
 directory. This is what lets `alignment/` sample a "Reference" episode of the same task for its

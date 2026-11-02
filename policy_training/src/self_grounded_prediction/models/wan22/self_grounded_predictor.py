@@ -373,8 +373,10 @@ class SelfGroundedPredictor(torch.nn.Module):
                 "Set `load_text_encoder=true` or provide precomputed `context/context_mask`."
             )
         ids, mask = self.tokenizer(prompt, return_mask=True, add_special_tokens=True)
-        ids = ids.to(self.device)
-        mask = mask.to(self.device, dtype=torch.bool)
+        # The text encoder may live on a separate device to fit the policy in memory.
+        encoder_device = next(self.text_encoder.parameters()).device
+        ids = ids.to(encoder_device)
+        mask = mask.to(encoder_device, dtype=torch.bool)
         prompt_emb = self.text_encoder(ids, mask)
         # Zero out padding embeddings (same as pre-computed instruction.pt).
         # Keep original mask so padding positions have mask=False, matching
@@ -385,7 +387,7 @@ class SelfGroundedPredictor(torch.nn.Module):
         seq_lens = mask.gt(0).sum(dim=1).long()
         for i, v in enumerate(seq_lens):
             prompt_emb[i, v:] = 0
-        return prompt_emb.to(device=self.device), mask
+        return prompt_emb.to(device=self.device), mask.to(self.device)
 
     def _append_proprio_to_context(
         self,
@@ -1359,7 +1361,9 @@ class SelfGroundedPredictor(torch.nn.Module):
         )
         loss_video = (loss_video_per_sample * video_weight).mean()
 
-        action_loss_token = F.mse_loss(pred_action.float(), target_action.float(), reduction="none").mean(dim=2) # [B, T]
+        action_loss_token = self._action_loss_per_token(
+            pred_action, target_action, sample.get("action_dim_mask")
+        )
         if action_is_pad is not None:
             valid = (~action_is_pad).to(device=action_loss_token.device, dtype=action_loss_token.dtype)
             valid_sum = valid.sum(dim=1).clamp(min=1.0)
@@ -2542,6 +2546,20 @@ class SelfGroundedPredictor(torch.nn.Module):
         if optimizer is not None and "optimizer" in payload:
             optimizer.load_state_dict(payload["optimizer"])
         return payload
+
+    @staticmethod
+    def _action_loss_per_token(pred_action, target_action, dimension_mask=None):
+        error = F.mse_loss(pred_action.float(), target_action.float(), reduction="none")
+        if dimension_mask is None:
+            return error.mean(dim=2)
+        if (
+            dimension_mask.dtype != torch.bool
+            or tuple(dimension_mask.shape) != (error.shape[0], error.shape[2])
+            or not dimension_mask.any(dim=-1).all()
+        ):
+            raise ValueError("action_dim_mask must be boolean [B,D] with a valid dimension per sample")
+        weights = dimension_mask.to(device=error.device, dtype=error.dtype).unsqueeze(1)
+        return (error * weights).sum(dim=-1) / weights.sum(dim=-1)
 
     def forward(self, *args, **kwargs):
         return self.training_loss(*args, **kwargs)
