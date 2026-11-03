@@ -305,7 +305,29 @@ columns become nonzero, while the six padded columns remain zero. A strict reloa
 with loss `3.42`; 23 regression tests pass. Reports live under
 `/llm/models/HOST/validation/stage1_neutral_10steps/` and `stage1_neutral_resume/`.
 `passed` covers execution and short-run loss safety only, not convergence or policy quality.
-The 500-step run has not been started.
+
+**Joint-delta actions and qpos-encoder fix (opt-in).** The 500-step run (lr 1e-5) and an
+8-episode overfit test (lr 1e-4, `run_robotwin_xpu_overfit.sh`) both stayed worse than holding
+the current qpos in the open-loop check, even on trained episodes. The model followed large
+motions but kept a ~0.2 rad error when the expert was static. After 200 steps the zero-initialized
+qpos encoder columns had grown to std ~0.004, against ~0.12 in the released encoder, so the policy
+barely saw its own state. Two options address this:
+
+- `--action-mode qpos_delta` trains `left_arm` / `right_arm` actions as offsets from the qpos at
+  the observation frame, so predicting 0 holds the current pose. Grippers stay absolute.
+  Offsets are normalized with symmetric `<key>_delta` ranges, which `prepare_robotwin_xpu_data.py`
+  now writes from training episodes for offsets up to `action_frames * sampling_interval_max_mult`
+  (48 frames). Datasets prepared earlier lack these entries, so prepare a new directory. The
+  evaluator reads `qpos_delta_keys` from the checkpoint config and adds the current qpos back,
+  so the server still returns absolute qpos.
+- `--qpos-encoder-init random` draws the 14 qpos columns at the released per-column scale with
+  random directions; padded columns stay zero and the bias is kept. `--proprio-lr-scale` sets a
+  separate learning-rate multiplier for the encoder (default 1).
+
+`run_robotwin_xpu_overfit.sh` now defaults to `qpos_delta` + `random` on
+`/llm/datasets/HOST/robotwin_overfit4_delta`. A probe (2 updates x 4 microbatches, lr 1e-4) showed
+no loss spike (max microbatch action loss 4.9) and qpos-encoder gradients of 0.03–0.06, up from
+~0.016 with neutral initialization.
 
 `scripts/diagnose_robotwin_xpu_actions.py` records fixed samples/RNG and per-layer values.
 Use `--neutral-qpos-encoder` for neutral-encoder ablation or `--replay /path/to/case_1.pt`

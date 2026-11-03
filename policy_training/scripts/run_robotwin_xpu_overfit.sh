@@ -3,7 +3,7 @@
 #
 # Prepares 4 episodes per training task (2 train + 2 val), trains Stage 1 on the 8 train
 # episodes, then runs the open-loop check on those same train episodes for the new
-# checkpoint and for the existing full-data step-500 checkpoint.
+# checkpoint (and optionally for BASELINE_CHECKPOINT).
 #   beats hold on its own training episodes -> mostly under-training / learning rate
 #   still worse than hold                    -> action representation or trainable capacity
 #
@@ -12,7 +12,10 @@
 #   cd /llm/zhuyong/vla/HOST
 #   bash policy_training/scripts/run_robotwin_xpu_overfit.sh
 # Overridable: OVERFIT_DATA_DIR, OVERFIT_RUN_DIR, OVERFIT_STEPS, OVERFIT_LR,
-#              BASELINE_CHECKPOINT (empty string skips the baseline evaluation).
+#              ACTION_MODE (qpos_delta|absolute), QPOS_ENCODER_INIT (random|neutral|released),
+#              PROPRIO_LR_SCALE, BASELINE_CHECKPOINT (empty skips the baseline evaluation).
+# The first run (absolute qpos, neutral init, lr 1e-4) is the reference result on the same
+# 8 episodes: /llm/models/HOST/robotwin_overfit_20261102_154003/openloop_overfit.
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -25,11 +28,15 @@ if [[ "${CONDA_DEFAULT_ENV:-}" != "HOST_Policy" ]]; then
 fi
 
 SCRIPTS=policy_training/scripts
-DATA_DIR="${OVERFIT_DATA_DIR:-/llm/datasets/HOST/robotwin_overfit4}"
+# Prepared after qpos-delta norms were added to the mapping; same episodes as robotwin_overfit4.
+DATA_DIR="${OVERFIT_DATA_DIR:-/llm/datasets/HOST/robotwin_overfit4_delta}"
 RUN_DIR="${OVERFIT_RUN_DIR:-/llm/models/HOST/robotwin_overfit_$(date +%Y%m%d_%H%M%S)}"
 STEPS="${OVERFIT_STEPS:-200}"
 LR="${OVERFIT_LR:-1e-4}"
-BASELINE_CHECKPOINT="${BASELINE_CHECKPOINT-/llm/models/HOST/robotwin_stage1_fixed_20261030_153945/step_500}"
+ACTION_MODE="${ACTION_MODE:-qpos_delta}"
+QPOS_ENCODER_INIT="${QPOS_ENCODER_INIT:-random}"
+PROPRIO_LR_SCALE="${PROPRIO_LR_SCALE:-1}"
+BASELINE_CHECKPOINT="${BASELINE_CHECKPOINT-}"
 LOG_DIR="${RUN_DIR}/logs"
 mkdir -p "$LOG_DIR"
 export XFORMERS_DISABLED=1
@@ -41,7 +48,8 @@ step() {
     echo "==== [$(date '+%F %T')] ${name} done" | tee -a "${LOG_DIR}/run.log"
 }
 
-echo "data=${DATA_DIR} run=${RUN_DIR} steps=${STEPS} lr=${LR} baseline=${BASELINE_CHECKPOINT:-none}" \
+echo "data=${DATA_DIR} run=${RUN_DIR} steps=${STEPS} lr=${LR} action=${ACTION_MODE}" \
+    "qpos_init=${QPOS_ENCODER_INIT} proprio_lr_scale=${PROPRIO_LR_SCALE} baseline=${BASELINE_CHECKPOINT:-none}" \
     | tee "${LOG_DIR}/run.log"
 
 if [[ ! -d "$DATA_DIR" ]]; then
@@ -66,7 +74,9 @@ step 3_train python "${SCRIPTS}/train_robotwin_xpu_stage1.py" \
     --gradient-accumulation-steps 4 \
     --save-every "$STEPS" \
     --learning-rate "$LR" \
-    --qpos-encoder-init neutral
+    --action-mode "$ACTION_MODE" \
+    --qpos-encoder-init "$QPOS_ENCODER_INIT" \
+    --proprio-lr-scale "$PROPRIO_LR_SCALE"
 
 printf -v STEP_DIR "%s/train/step_%d" "$RUN_DIR" "$STEPS"
 step 4_openloop_overfit python "${SCRIPTS}/evaluate_robotwin_xpu_openloop.py" \

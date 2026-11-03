@@ -22,7 +22,11 @@ from prepare_robotwin_xpu_data import dtw_progress, resample_indices
 from self_grounded_prediction.models.wan22.self_grounded_predictor import SelfGroundedPredictor
 from self_grounded_predictor_eval import SelfGroundedPredictorEval
 from self_grounded_prediction.trainer import Wan22Trainer
-from train_robotwin_xpu_stage1 import initialize_qpos_encoder
+from train_robotwin_xpu_stage1 import build_optimizer, initialize_qpos_encoder
+from prepare_robotwin_xpu_data import DELTA_KEYS, qpos_delta_norm_fields
+from action_utils import add_qpos_reference, denormalize_action, load_action_norm_bounds, qpos_delta_columns
+from self_grounded_prediction.datasets.custom.joint_action_mapping_norms import build_norm_vectors
+from self_grounded_prediction.datasets.custom.mydatasets import CustomDataset
 from evaluate_robotwin_xpu_openloop import chunk_metrics, joints_dict, summarize
 
 
@@ -352,6 +356,108 @@ class RobotwinDeploymentTests(unittest.TestCase):
         self.assertEqual(joints["left_arm"], [0, 1, 2, 3, 4, 5])
         self.assertEqual(joints["left_gripper"], 6.0)
         self.assertEqual(joints["right_gripper"], 13.0)
+
+    def _delta_mapping(self):
+        nmd = {key: {"min": [-1.0] * width, "delta": [2.0] * width}
+               for key, width in zip(self.keys, [6, 1, 6, 1])}
+        nmd["left_gripper"] = nmd["right_gripper"] = {"min": [0.0], "delta": [1.0]}
+        nmd["left_arm_delta"] = {"min": [-0.5] * 6, "delta": [1.0] * 6}
+        nmd["right_arm_delta"] = {"min": [-0.25] * 6, "delta": [0.5] * 6}
+        return nmd
+
+    def test_norm_helper_copies_stay_identical(self):
+        root = Path(__file__).resolve().parents[1]
+        self.assertEqual(
+            (root / "src/self_grounded_prediction/datasets/custom/joint_action_mapping_norms.py").read_text(),
+            (root / "eval/real_openloop/tools/joint_action_mapping_norms.py").read_text(),
+        )
+
+    def test_qpos_delta_norms_use_delta_entries_and_keep_grippers_absolute(self):
+        nmd = self._delta_mapping()
+        nm, nd = build_norm_vectors(self.keys, nmd, qpos_delta_keys=DELTA_KEYS)
+        np.testing.assert_allclose(nm, [-0.5] * 6 + [0.0] + [-0.25] * 6 + [0.0])
+        np.testing.assert_allclose(nd, [1.0] * 6 + [1.0] + [0.5] * 6 + [1.0])
+        del nmd["right_arm_delta"]
+        with self.assertRaisesRegex(RuntimeError, "right_arm_delta"):
+            build_norm_vectors(self.keys, nmd, qpos_delta_keys=DELTA_KEYS)
+        with self.assertRaisesRegex(ValueError, "mutually exclusive"):
+            build_norm_vectors(self.keys, nmd, use_relative=True, qpos_delta_keys=DELTA_KEYS)
+        with self.assertRaisesRegex(ValueError, "not in action_keys"):
+            build_norm_vectors(self.keys, nmd, qpos_delta_keys=["head"])
+
+    def test_qpos_delta_norm_fields_are_symmetric_and_bounded_by_offset(self):
+        qpos = np.zeros((10, 14))
+        qpos[:, 0] = np.arange(10) * 0.1       # left arm joint 0 moves 0.1 rad per frame
+        qpos[:, 7] = np.arange(10) * -0.2      # right arm joint 0 moves -0.2 rad per frame
+        qpos[:, 6] = np.arange(10) % 2         # gripper is never a delta key
+        fields = qpos_delta_norm_fields([qpos], max_offset=3)
+        self.assertEqual(set(fields), {"left_arm_delta", "right_arm_delta"})
+        np.testing.assert_allclose(fields["left_arm_delta"]["min"][0], -0.3)
+        np.testing.assert_allclose(fields["right_arm_delta"]["delta"][0], 1.2)
+        # Static joints get the floor range; zero offset normalises to exactly zero.
+        self.assertAlmostEqual(fields["left_arm_delta"]["min"][1], -1e-3)
+        for field in fields.values():
+            for low, width in zip(field["min"], field["delta"]):
+                self.assertAlmostEqual(2 * (0 - low) / width - 1, 0.0)
+
+    def test_qpos_delta_actions_round_trip_from_dataset_to_evaluator(self):
+        nmd = self._delta_mapping()
+        (self.root / "robotwin_joint_action_mapping.json").write_text(json.dumps({"episode": {
+            "action_keys": self.keys, "joint_keys": self.keys, "norm_min_delta": nmd,
+        }}))
+        reference = np.linspace(-0.4, 0.4, 14).astype(np.float32)
+        chunk = np.repeat(reference[None], 24, axis=0)
+        chunk[:, :6] += np.linspace(0, 0.3, 24)[:, None]
+        chunk[:, 7:13] -= np.linspace(0, 0.2, 24)[:, None]
+        chunk[:, [6, 13]] = np.linspace(0, 1, 24)[:, None]
+        dataset = SimpleNamespace(
+            qpos_delta_keys=DELTA_KEYS,
+            _build_norm_vectors=lambda *args, **kwargs: CustomDataset._build_norm_vectors(None, *args, **kwargs),
+        )
+        col_map = {"left_arm": (0, 6), "left_gripper": (6, 1), "right_arm": (7, 6), "right_gripper": (13, 1)}
+        ep_raw = {"action_keys": self.keys, "joint_keys": self.keys, "col_map": col_map, "nmd": nmd}
+        normalized = CustomDataset._normalize_qpos_delta_actions(dataset, chunk, reference, ep_raw)
+        np.testing.assert_allclose(normalized[0, :6], 0.0, atol=1e-6)    # no motion yet -> 0
+        np.testing.assert_allclose(normalized[0, 7:13], 0.0, atol=1e-6)
+
+        low, high = load_action_norm_bounds(
+            "robotwin", str(self.root), use_6d_rotation=False, use_relative_action=False,
+            qpos_delta_keys=DELTA_KEYS,
+        )
+        columns = qpos_delta_columns("robotwin", str(self.root), DELTA_KEYS)
+        self.assertEqual(columns, [(0, 6), (7, 6)])
+        decoded = add_qpos_reference(denormalize_action(normalized, low, high), reference, columns)
+        np.testing.assert_allclose(decoded, chunk, atol=1e-5)
+
+        ep_raw["joint_keys"] = self.keys[:2]
+        with self.assertRaisesRegex(ValueError, "identical"):
+            CustomDataset._normalize_qpos_delta_actions(dataset, chunk, reference, ep_raw)
+
+    def test_random_qpos_encoder_matches_released_scale_with_new_directions(self):
+        encoder = torch.nn.Linear(20, 4096)
+        with torch.no_grad():
+            encoder.weight.normal_(0.0, 0.12)
+        released = encoder.weight.detach().clone()
+        bias = encoder.bias.detach().clone()
+        torch.manual_seed(0)
+        initialize_qpos_encoder(SimpleNamespace(proprio_encoder=encoder), "random", resuming=False)
+        torch.testing.assert_close(encoder.weight[:, :14].std(dim=0), released[:, :14].std(dim=0),
+                                   rtol=0.1, atol=0)
+        self.assertEqual(torch.count_nonzero(encoder.weight[:, 14:]), 0)
+        torch.testing.assert_close(encoder.bias, bias)
+        correlation = torch.corrcoef(torch.stack([encoder.weight[:, 0], released[:, 0]]))[0, 1]
+        self.assertLess(abs(correlation.item()), 0.1)
+
+    def test_proprio_encoder_gets_its_own_learning_rate(self):
+        model = torch.nn.Module()
+        model.proprio_encoder = torch.nn.Linear(20, 8)
+        model.head = torch.nn.Linear(8, 8)
+        optimizer = build_optimizer(model, 1e-4, 10.0)
+        lrs = [group["lr"] for group in optimizer.param_groups]
+        self.assertEqual(lrs, [1e-4, 1e-3])
+        proprio_ids = {id(parameter) for parameter in model.proprio_encoder.parameters()}
+        self.assertEqual({id(parameter) for parameter in optimizer.param_groups[1]["params"]}, proprio_ids)
+        self.assertFalse(proprio_ids & {id(parameter) for parameter in optimizer.param_groups[0]["params"]})
 
 
 if __name__ == "__main__":

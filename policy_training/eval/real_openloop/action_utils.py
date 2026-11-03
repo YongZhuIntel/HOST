@@ -66,6 +66,34 @@ def build_action_col_map(
     return col_map
 
 
+def qpos_delta_columns(
+    dataset_name: str,
+    joint_action_mapping_dir: str,
+    qpos_delta_keys,
+) -> list:
+    """(start, dim) action columns stored as offsets from the current qpos."""
+    cache = load_joint_action_mapping_cache(joint_action_mapping_dir)
+    entry = get_default_mapping_entry(cache.get(dataset_name) or {})
+    action_keys = entry["action_keys"]
+    if action_keys != entry.get("joint_keys"):
+        raise ValueError("qpos_delta_keys requires identical action_keys and joint_keys")
+    columns, start = [], 0
+    for key in action_keys:
+        dim = len(parse_field_norms(key, entry["norm_min_delta"])[0])
+        if key in qpos_delta_keys:
+            columns.append((start, dim))
+        start += dim
+    return columns
+
+
+def add_qpos_reference(action_raw: np.ndarray, current_qpos: np.ndarray, columns) -> np.ndarray:
+    """Turn denormalised qpos offsets back into absolute targets."""
+    absolute = np.array(action_raw, dtype=np.float32, copy=True)
+    for start, dim in columns:
+        absolute[:, start:start + dim] += current_qpos[start:start + dim]
+    return absolute
+
+
 def load_joint_keys(
     dataset_name: str,
     joint_action_mapping_dir: str,

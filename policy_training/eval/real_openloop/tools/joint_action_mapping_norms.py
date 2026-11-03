@@ -93,10 +93,22 @@ def build_norm_vectors(
     ds_factor: int = 1,
     use_relative: bool = False,
     use_6d_rotation: bool = False,
+    qpos_delta_keys=(),
 ) -> Tuple[np.ndarray, np.ndarray]:
+    """qpos_delta_keys: absolute action keys stored as offsets from the current qpos;
+    their norms come from the "<key>_delta" entry of norm_min_delta."""
+    if qpos_delta_keys and use_relative:
+        raise ValueError("qpos_delta_keys and use_relative are mutually exclusive")
+    unknown = set(qpos_delta_keys) - set(action_keys)
+    if unknown:
+        raise ValueError(f"qpos_delta_keys not in action_keys: {sorted(unknown)}")
     nm_list, nd_list = [], []
     for key in action_keys:
-        if use_relative:
+        if key in qpos_delta_keys:
+            mn, nd = parse_field_norms(key + "_delta", nmd)
+            nm_list.extend(mn)
+            nd_list.extend(nd)
+        elif use_relative:
             if use_6d_rotation and key.endswith("_rotation"):
                 # Relative 6D rotation: values inherently in [-1, 1]
                 nm_list.extend([-1.0] * 6)
@@ -172,6 +184,7 @@ def load_action_norm_bounds(
     use_relative_action: bool,
     ds_factor: int = 1,
     mapping_cache: Optional[Dict[str, Any]] = None,
+    qpos_delta_keys=(),
 ) -> Tuple[np.ndarray, np.ndarray]:
     """(norm_low, norm_high) with norm_high = nm + nd."""
     if mapping_cache is None:
@@ -189,6 +202,7 @@ def load_action_norm_bounds(
         ds_factor=ds_factor,
         use_relative=use_relative_action,
         use_6d_rotation=use_6d_rotation,
+        qpos_delta_keys=qpos_delta_keys,
     )
     return nm, nm + nd
 

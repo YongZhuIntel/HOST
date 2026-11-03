@@ -21,6 +21,7 @@ train:
   use_relative_action: true
   skip_no_action: true
   pad_to_model_dims: false          # opt-in: zero-pad qpos and mask padded action dimensions
+  qpos_delta_keys: []               # opt-in: action keys trained as offsets from current qpos
   min_episode_seconds: 4
 
   # Static frame removal
@@ -160,6 +161,7 @@ val:
   use_relative_action: ${data.train.use_relative_action}
   skip_no_action: true
   pad_to_model_dims: ${data.train.pad_to_model_dims}
+  qpos_delta_keys: ${data.train.qpos_delta_keys}
   min_episode_seconds: ${data.train.min_episode_seconds}
 
   # Static frame removal
@@ -218,6 +220,7 @@ extra_val:
     use_relative_action: ${data.train.use_relative_action}
     skip_no_action: true
     pad_to_model_dims: ${data.train.pad_to_model_dims}
+    qpos_delta_keys: ${data.train.qpos_delta_keys}
     min_episode_seconds: ${data.train.min_episode_seconds}
 
     remove_static_frames: ${data.train.remove_static_frames}

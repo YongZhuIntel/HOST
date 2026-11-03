@@ -308,6 +308,11 @@ class CustomDataset(Dataset):
             self.num_view_probs = {1: 1.0}
         self.skip_no_action = getattr(args, "skip_no_action", False)
         self.pad_to_model_dims = bool(getattr(args, "pad_to_model_dims", False))
+        # Opt-in joint-space actions: these keys become offsets from the qpos at the
+        # observation frame, so a zero prediction holds the current pose.
+        self.qpos_delta_keys = list(getattr(args, "qpos_delta_keys", None) or [])
+        if self.qpos_delta_keys and self.use_relative_action:
+            raise ValueError("qpos_delta_keys and use_relative_action are mutually exclusive")
         self.min_episode_seconds = float(
             getattr(args, "min_episode_seconds", MIN_PHYSICAL_SECONDS_THRESHOLD)
         )
@@ -1407,7 +1412,7 @@ class CustomDataset(Dataset):
         return parse_field_norms(field_key, nmd)
 
     def _build_norm_vectors(self, action_keys, nmd, ds_factor=1,
-                            use_relative=False, use_6d_rotation=False):
+                            use_relative=False, use_6d_rotation=False, qpos_delta_keys=()):
         """Build flat (nm, nd) float32 norm arrays for a list of action keys.
 
         Handles three modes uniformly so that both training normalisation and
@@ -1434,6 +1439,7 @@ class CustomDataset(Dataset):
             ds_factor=ds_factor,
             use_relative=use_relative,
             use_6d_rotation=use_6d_rotation,
+            qpos_delta_keys=qpos_delta_keys,
         )
 
     def _load_episode_raw(self, video_info):
@@ -1740,6 +1746,23 @@ class CustomDataset(Dataset):
             use_relative=True, use_6d_rotation=self.use_6d_rotation,
         )
         return np.clip(2.0 * (rel_raw.astype(np.float32) - nm) / nd - 1.0, -1.0, 1.0)
+
+    def _normalize_qpos_delta_actions(self, action_chunk, reference, ep_raw):
+        """Normalise a joint-space chunk with qpos_delta_keys as offsets from `reference`.
+
+        `reference` is the absolute action at the observation frame; for joint-space
+        datasets (action_keys == joint_keys) it equals the current qpos.
+        """
+        if ep_raw['action_keys'] != ep_raw['joint_keys']:
+            raise ValueError("qpos_delta_keys requires identical action_keys and joint_keys")
+        chunk = action_chunk.astype(np.float32).copy()
+        for key in self.qpos_delta_keys:
+            start, dim = ep_raw['col_map'][key]
+            chunk[:, start:start + dim] -= reference[start:start + dim]
+        nm, nd = self._build_norm_vectors(
+            ep_raw['action_keys'], ep_raw['nmd'], qpos_delta_keys=self.qpos_delta_keys,
+        )
+        return np.clip(2.0 * (chunk - nm) / nd - 1.0, -1.0, 1.0)
 
     @staticmethod
     def _assemble_raw_actions(entries, action_keys, use_6d_rotation):
@@ -3140,6 +3163,10 @@ class CustomDataset(Dataset):
                 action_raw = self._normalize_relative_actions(
                     rel_chunk, _ep_raw['action_keys'], _ep_raw['nmd'],
                     ds_factor=1,
+                )
+            elif self.qpos_delta_keys:
+                action_raw = self._normalize_qpos_delta_actions(
+                    action_chunk, scene["action"][agent_frame_indices[0]], _ep_raw,
                 )
             else:
                 # Absolute normalization

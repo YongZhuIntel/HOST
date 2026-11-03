@@ -22,7 +22,7 @@ import numpy as np
 from omegaconf import OmegaConf
 import torch
 
-from prepare_robotwin_xpu_data import write_json
+from prepare_robotwin_xpu_data import DELTA_KEYS, WIDTHS, write_json
 from validate_robotwin_xpu import build_config, load_released_weights
 from self_grounded_prediction.datasets.custom.mydatasets import CustomCollator
 from self_grounded_prediction.trainer import Wan22Trainer
@@ -45,6 +45,12 @@ def build_training_config(args):
     config.batch_size = 1
     config.activation_offload = args.activation_offload
     config.qpos_encoder_init = args.qpos_encoder_init
+    config.action_mode = args.action_mode
+    config.proprio_lr_scale = args.proprio_lr_scale
+    if args.action_mode == "qpos_delta":
+        for split in ("train", "val"):
+            if split in config.data:
+                config.data[split].qpos_delta_keys = list(DELTA_KEYS)
     config.max_action_loss = args.max_action_loss
     config.mixed_precision = "bf16"
     config.seed = args.seed
@@ -53,18 +59,40 @@ def build_training_config(args):
 
 
 def initialize_qpos_encoder(model, mode: str, *, resuming: bool) -> None:
-    if mode not in ("released", "neutral"):
+    if mode not in ("released", "neutral", "random"):
         raise ValueError(f"Unknown qpos encoder initialization: {mode}")
     if resuming or mode == "released":
         return
     encoder = model.proprio_encoder
     if not isinstance(encoder, torch.nn.Linear) or encoder.in_features != 20:
-        raise ValueError("Neutral qpos initialization requires the 20-input linear proprio encoder")
+        raise ValueError("Neutral/random qpos initialization requires the 20-input linear proprio encoder")
     # The pretrained input columns encode end-effector pose, not qpos. Keep the
     # neutral-state bias while learning the new input semantics from real qpos.
     with torch.no_grad():
-        encoder.weight.zero_()
-    logger.info("Initialized qpos encoder weights to zero; preserved bias and trainable real-qpos input")
+        if mode == "neutral":
+            encoder.weight.zero_()
+        else:
+            # Zero weights learn ~30x below the released scale in 200 steps, so the
+            # policy barely sees its state. Draw qpos columns at the released per-column
+            # scale with random directions; padded columns stay zero.
+            qpos_dim = sum(WIDTHS)
+            released = encoder.weight.float()
+            column_std = released[:, :qpos_dim].std(dim=0)
+            weight = torch.zeros_like(released)
+            weight[:, :qpos_dim] = torch.randn_like(released[:, :qpos_dim]) * column_std
+            encoder.weight.copy_(weight.to(encoder.weight.dtype))
+    logger.info("Initialized qpos encoder weights (%s); preserved bias and trainable real-qpos input", mode)
+
+
+def build_optimizer(model, learning_rate: float, proprio_lr_scale: float):
+    proprio = [parameter for parameter in model.proprio_encoder.parameters() if parameter.requires_grad]
+    proprio_ids = {id(parameter) for parameter in proprio}
+    others = [parameter for parameter in model.parameters()
+              if parameter.requires_grad and id(parameter) not in proprio_ids]
+    groups = [{"params": others, "lr": learning_rate}]
+    if proprio:
+        groups.append({"params": proprio, "lr": learning_rate * proprio_lr_scale})
+    return torch.optim.AdamW(groups, weight_decay=0.01, betas=(0.9, 0.95), foreach=False)
 
 
 def save_training_checkpoint(model, optimizer, config, step, sampler_state, output):
@@ -95,6 +123,8 @@ def train(args):
         raise ValueError("Learning rate must be finite and positive")
     if not np.isfinite(args.max_action_loss) or args.max_action_loss <= 0:
         raise ValueError("max_action_loss must be finite and positive")
+    if not np.isfinite(args.proprio_lr_scale) or args.proprio_lr_scale <= 0:
+        raise ValueError("proprio_lr_scale must be finite and positive")
     if args.probe and args.max_steps * args.gradient_accumulation_steps > 10:
         raise ValueError("Probe is limited to 10 forward/backward microbatches")
     if resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 4096:
@@ -140,7 +170,7 @@ def train(args):
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
     trainable = sum(parameter.numel() for parameter in parameters)
     logger.info("Stage 1 trainable parameters: %d; transformer blocks and visual encoder frozen", trainable)
-    optimizer = torch.optim.AdamW(parameters, lr=args.learning_rate, weight_decay=0.01, betas=(0.9, 0.95), foreach=False)
+    optimizer = build_optimizer(model, args.learning_rate, args.proprio_lr_scale)
     collator = CustomCollator(512)
     order, cursor, start_step = list(range(len(dataset))), 0, 0
     random.shuffle(order)
@@ -150,11 +180,13 @@ def train(args):
         previous = OmegaConf.load(args.resume / "config.yaml")
         previous_values = OmegaConf.to_container(previous, resolve=True)
         current_values = OmegaConf.to_container(config, resolve=True)
+        # Runs saved before these options existed used their current defaults.
+        legacy_defaults = {"action_mode": "absolute", "proprio_lr_scale": 1.0}
         for field in (
             "data", "model", "gradient_accumulation_steps", "learning_rate", "activation_offload",
-            "qpos_encoder_init", "max_action_loss",
+            "qpos_encoder_init", "max_action_loss", "action_mode", "proprio_lr_scale",
         ):
-            if previous_values[field] != current_values[field]:
+            if previous_values.get(field, legacy_defaults.get(field)) != current_values[field]:
                 raise ValueError(f"Resume configuration mismatch: {field}")
         state = torch.load(args.resume / "training_state.pt", map_location="cpu", weights_only=False)
         optimizer.load_state_dict(state["optimizer"])
@@ -245,6 +277,7 @@ def train(args):
         "action_head_updated": updated, "seconds": time.monotonic() - start,
         "convergence": "not_evaluated",
         "qpos_encoder_init": args.qpos_encoder_init, "qpos_encoder_updated": proprio_updated,
+        "action_mode": args.action_mode, "proprio_lr_scale": args.proprio_lr_scale,
         "max_microbatch_action_loss": max_observed_action_loss,
         "step_loss_range": [min(observed_losses), max(observed_losses)],
         "last_step": metrics,
@@ -267,8 +300,12 @@ def main():
     parser.add_argument("--probe", action="store_true", help="Up to 10 microbatches, without large checkpoint writes")
     parser.add_argument("--activation-offload", action=argparse.BooleanOptionalAction, default=True,
                         help="Offload tensors saved for backward to CPU to fit a B60")
-    parser.add_argument("--qpos-encoder-init", choices=["released", "neutral"], default="released",
+    parser.add_argument("--qpos-encoder-init", choices=["released", "neutral", "random"], default="released",
                         help="Explicit new-run initialization; resume always preserves learned weights")
+    parser.add_argument("--action-mode", choices=["absolute", "qpos_delta"], default="absolute",
+                        help="qpos_delta trains arm actions as offsets from the current qpos")
+    parser.add_argument("--proprio-lr-scale", type=float, default=1.0,
+                        help="Learning-rate multiplier for the qpos (proprio) encoder")
     parser.add_argument("--max-action-loss", type=float, default=1e4,
                         help="Abort before update if a microbatch's weighted action loss exceeds this safety limit")
     train(parser.parse_args())

@@ -295,7 +295,27 @@ reserved 19.01 GiB。保存的编码器 14 个有效输入列共 57344 个权重
 23 项回归通过。报告在容器
 `/llm/models/HOST/validation/stage1_neutral_10steps/training_report.json` 和
 `stage1_neutral_resume/`。`passed` 仅指执行和短步数值防护，
-**不表示损失已收敛、策略有效或闭环成功**；500 步长训未启动。
+**不表示损失已收敛、策略有效或闭环成功**。
+
+**关节增量动作与 qpos 编码器修复（需显式开启）。** 之后跑的 500 步训练（学习率 1e-5）和
+8 回合过拟合测试（学习率 1e-4，`run_robotwin_xpu_overfit.sh`）在开环检查中都不如
+"保持当前 qpos"，即使在训练过的回合上也是如此。模型能跟上大幅动作，但专家静止时仍有约
+0.2 弧度的误差。训练 200 步后，清零初始化的 qpos 编码器列标准差只有约 0.004，而发布权重中
+约为 0.12，策略几乎感知不到自身状态。为此新增两个选项：
+
+- `--action-mode qpos_delta`：`left_arm` / `right_arm` 动作改为相对观测帧 qpos 的增量，
+  预测 0 即保持当前姿态；夹爪仍为绝对值。增量使用对称的 `<key>_delta` 归一化范围，
+  `prepare_robotwin_xpu_data.py` 现在会用训练回合统计偏移不超过
+  `action_frames * sampling_interval_max_mult`（48 帧）的范围并写入映射。之前准备的数据集
+  没有这些条目，需要准备到新目录。评估器从 checkpoint 配置读取 `qpos_delta_keys` 并加回
+  当前 qpos，服务端返回的仍是绝对 qpos。
+- `--qpos-encoder-init random`：14 个 qpos 列按发布权重的逐列尺度随机初始化（方向随机），
+  补零列保持为零，保留偏置。`--proprio-lr-scale` 为编码器单独设置学习率倍数（默认 1）。
+
+`run_robotwin_xpu_overfit.sh` 现在默认使用 `qpos_delta` + `random`，数据目录为
+`/llm/datasets/HOST/robotwin_overfit4_delta`。探测（2 次更新 × 4 个微批次，学习率 1e-4）
+未出现 loss 尖峰（最大微批次动作 loss 4.9），qpos 编码器梯度为 0.03–0.06，
+清零初始化时约为 0.016。
 
 诊断脚本 `scripts/diagnose_robotwin_xpu_actions.py` 可保存固定样本/RNG 和逐层数值。
 使用 `--neutral-qpos-encoder` 做中性初始化消融，或 `--replay /path/to/case_1.pt`

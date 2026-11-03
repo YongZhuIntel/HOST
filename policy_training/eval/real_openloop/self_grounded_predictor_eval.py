@@ -33,12 +33,14 @@ from omegaconf import OmegaConf
 from hydra.utils import instantiate
 
 from action_utils import (
+    add_qpos_reference,
     build_action_col_map,
     decode_6d_to_euler,
     denormalize_action,
     load_action_norm_bounds,
     load_joint_keys,
     load_joint_norm_min_delta,
+    qpos_delta_columns,
     relative_to_absolute,
 )
 from self_grounded_prediction.datasets.custom.mydatasets import CustomDataset
@@ -145,6 +147,9 @@ class SelfGroundedPredictorEval:
         self.cam_mapping_dir          = dcfg.cam_mapping_dir
         self.use_6d_rotation          = bool(dcfg.use_6d_rotation)
         self.use_relative_action      = bool(dcfg.use_relative_action)
+        self.qpos_delta_keys          = list(dcfg.get("qpos_delta_keys", None) or [])
+        if self.qpos_delta_keys and self.use_relative_action:
+            raise ValueError("qpos_delta_keys and use_relative_action are mutually exclusive")
         # Per-dataset image size: (W, H)
         cfg_img_size = getattr(dcfg, 'dataset_image_size', None)
         if cfg_img_size is None:
@@ -254,6 +259,11 @@ class SelfGroundedPredictorEval:
             self.joint_action_mapping_dir,
             use_6d_rotation=self.use_6d_rotation,
             use_relative_action=self.use_relative_action,
+            qpos_delta_keys=self.qpos_delta_keys,
+        )
+        self._qpos_delta_columns = (
+            qpos_delta_columns(dataset_name, self.joint_action_mapping_dir, self.qpos_delta_keys)
+            if self.qpos_delta_keys else []
         )
         self.j_nm, self.j_nd = load_joint_norm_min_delta(
             dataset_name,
@@ -1093,6 +1103,13 @@ class SelfGroundedPredictorEval:
                 use_6d_rotation=self.use_6d_rotation,
                 action_col_map=self._action_col_map,
             )
+            if self._qpos_delta_columns:
+                if joints is None:
+                    raise ValueError("qpos-delta checkpoints need the current joints to decode actions")
+                current_qpos = np.concatenate(
+                    [np.atleast_1d(np.asarray(joints[key], dtype=np.float32)) for key in self._joint_keys]
+                )
+                action_raw = add_qpos_reference(action_raw, current_qpos, self._qpos_delta_columns)
 
         # Phase 6: Progress → video frame index mapping
         # progress ∈ [-1, 1] → frame index ∈ [0, T_task - 1]

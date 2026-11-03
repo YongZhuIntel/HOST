@@ -25,6 +25,9 @@ DATASET = "robotwin_aloha_joint"
 KEYS = ["left_arm", "left_gripper", "right_arm", "right_gripper"]
 WIDTHS = [6, 1, 6, 1]
 VIEWS = ["head_camera", "wrist_camera"]
+# Arm joints can be trained as offsets from the current qpos; grippers stay absolute.
+DELTA_KEYS = ["left_arm", "right_arm"]
+DATA_TEMPLATE = Path(__file__).resolve().parents[1] / "configs/data/custom_cross_all.yaml"
 
 
 def write_json(path: Path, value) -> None:
@@ -61,6 +64,24 @@ def dtw_progress(cost):
     progress = sums / counts / (m - 1)
     progress[0], progress[-1] = 0.0, 1.0
     return progress
+
+
+def qpos_delta_norm_fields(episodes, max_offset: int, min_range: float = 1e-3) -> dict:
+    """Symmetric per-joint ranges of q[t+k] - q[t] for 1 <= k <= max_offset.
+
+    Symmetric bounds map a zero offset (hold the current pose) to a normalised 0.
+    """
+    largest = np.zeros(sum(WIDTHS))
+    for qpos in episodes:
+        for offset in range(1, min(max_offset, len(qpos) - 1) + 1):
+            largest = np.maximum(largest, np.abs(qpos[offset:] - qpos[:-offset]).max(axis=0))
+    fields, start = {}, 0
+    for key, width in zip(KEYS, WIDTHS):
+        if key in DELTA_KEYS:
+            bound = np.maximum(largest[start:start + width], min_range)
+            fields[f"{key}_delta"] = {"min": (-bound).tolist(), "delta": (2 * bound).tolist()}
+        start += width
+    return fields
 
 
 def resample_indices(count: int, source_fps: int, target_fps: int) -> np.ndarray:
@@ -128,9 +149,7 @@ def convert_episode(archive, member: str, output: Path, source_fps: int, target_
 
 
 def build_data_config(root: Path, fps: int):
-    template = OmegaConf.load(
-        Path(__file__).resolve().parents[1] / "configs/data/custom_cross_all.yaml"
-    )
+    template = OmegaConf.load(DATA_TEMPLATE)
     train = template.train
     train.data_path = str(root / "train" / f"{DATASET}_video_paths.json")
     train.cam_mapping_dir = str(root / "mappings")
@@ -210,6 +229,9 @@ def prepare(args) -> None:
         norm_fields[key] = {"min": low[offset:offset + width].tolist(),
                             "delta": delta[offset:offset + width].tolist()}
         offset += width
+    # Chunks span up to action_frames * sampling_interval_max_mult frames during training.
+    max_offset = int(args.target_fps * float(OmegaConf.load(DATA_TEMPLATE).train.sampling_interval_max_mult))
+    norm_fields.update(qpos_delta_norm_fields(training, max_offset))
     write_json(root / "mappings" / f"{DATASET}_joint_action_mapping.json", {
         str(root): {"joint_keys": KEYS, "action_keys": KEYS, "norm_min_delta": norm_fields},
     })
