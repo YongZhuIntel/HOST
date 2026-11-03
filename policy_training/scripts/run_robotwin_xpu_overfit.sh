@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Overfit test: can Stage 1 fit a tiny RoboTwin set at all?
+#
+# Prepares 4 episodes per training task (2 train + 2 val), trains Stage 1 on the 8 train
+# episodes, then runs the open-loop check on those same train episodes for the new
+# checkpoint and for the existing full-data step-500 checkpoint.
+#   beats hold on its own training episodes -> mostly under-training / learning rate
+#   still worse than hold                    -> action representation or trainable capacity
+#
+# Usage (inside test-image_zy_b8.1_conda):
+#   conda activate HOST_Policy
+#   cd /llm/zhuyong/vla/HOST
+#   bash policy_training/scripts/run_robotwin_xpu_overfit.sh
+# Overridable: OVERFIT_DATA_DIR, OVERFIT_RUN_DIR, OVERFIT_STEPS, OVERFIT_LR,
+#              BASELINE_CHECKPOINT (empty string skips the baseline evaluation).
+set -euo pipefail
+
+ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+ulimit -n 65536
+
+if [[ "${CONDA_DEFAULT_ENV:-}" != "HOST_Policy" ]]; then
+    echo "Run inside test-image_zy_b8.1_conda with: conda activate HOST_Policy" >&2
+    exit 1
+fi
+
+SCRIPTS=policy_training/scripts
+DATA_DIR="${OVERFIT_DATA_DIR:-/llm/datasets/HOST/robotwin_overfit4}"
+RUN_DIR="${OVERFIT_RUN_DIR:-/llm/models/HOST/robotwin_overfit_$(date +%Y%m%d_%H%M%S)}"
+STEPS="${OVERFIT_STEPS:-200}"
+LR="${OVERFIT_LR:-1e-4}"
+BASELINE_CHECKPOINT="${BASELINE_CHECKPOINT-/llm/models/HOST/robotwin_stage1_fixed_20261030_153945/step_500}"
+LOG_DIR="${RUN_DIR}/logs"
+mkdir -p "$LOG_DIR"
+export XFORMERS_DISABLED=1
+
+step() {
+    local name="$1"; shift
+    echo "==== [$(date '+%F %T')] ${name}" | tee -a "${LOG_DIR}/run.log"
+    "$@" 2>&1 | tee "${LOG_DIR}/${name}.log"
+    echo "==== [$(date '+%F %T')] ${name} done" | tee -a "${LOG_DIR}/run.log"
+}
+
+echo "data=${DATA_DIR} run=${RUN_DIR} steps=${STEPS} lr=${LR} baseline=${BASELINE_CHECKPOINT:-none}" \
+    | tee "${LOG_DIR}/run.log"
+
+if [[ ! -d "$DATA_DIR" ]]; then
+    step 1_prepare python "${SCRIPTS}/prepare_robotwin_xpu_data.py" \
+        --output-dir "$DATA_DIR" --limit-episodes 4
+else
+    echo "Reusing prepared data: ${DATA_DIR}" | tee -a "${LOG_DIR}/run.log"
+fi
+
+if [[ ! -f "${DATA_DIR}/data_validation_report.json" ]]; then
+    step 2_validate python "${SCRIPTS}/validate_robotwin_xpu_data.py" \
+        --data-dir "$DATA_DIR" --encode-text --all-samples
+else
+    echo "Reusing validated data and text caches" | tee -a "${LOG_DIR}/run.log"
+fi
+
+# Save only the final step (each checkpoint is ~16 GB).
+step 3_train python "${SCRIPTS}/train_robotwin_xpu_stage1.py" \
+    --data-dir "$DATA_DIR" \
+    --output-dir "${RUN_DIR}/train" \
+    --max-steps "$STEPS" \
+    --gradient-accumulation-steps 4 \
+    --save-every "$STEPS" \
+    --learning-rate "$LR" \
+    --qpos-encoder-init neutral
+
+printf -v STEP_DIR "%s/train/step_%d" "$RUN_DIR" "$STEPS"
+step 4_openloop_overfit python "${SCRIPTS}/evaluate_robotwin_xpu_openloop.py" \
+    --checkpoint-dir "$STEP_DIR" \
+    --data-dir "$DATA_DIR" --split train \
+    --output-dir "${RUN_DIR}/openloop_overfit"
+
+if [[ -n "$BASELINE_CHECKPOINT" ]]; then
+    step 5_openloop_baseline python "${SCRIPTS}/evaluate_robotwin_xpu_openloop.py" \
+        --checkpoint-dir "$BASELINE_CHECKPOINT" \
+        --data-dir "$DATA_DIR" --split train \
+        --output-dir "${RUN_DIR}/openloop_baseline_step500"
+fi
+
+echo "All steps finished. Results: ${RUN_DIR}" | tee -a "${LOG_DIR}/run.log"

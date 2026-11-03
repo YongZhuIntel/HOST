@@ -145,6 +145,8 @@ def main() -> None:
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--data-dir", type=Path, default=Path("/llm/datasets/HOST/robotwin_prepared"))
+    parser.add_argument("--split", choices=["train", "val"], default="val",
+                        help="Split for the 'seen' group; 'train' checks fitting of trained episodes")
     parser.add_argument("--heldout-dir", type=Path,
                         default=Path("/llm/zhuyong/RoboTwin/data/click_bell/aloha-agilex_clean"))
     parser.add_argument("--heldout-episodes", type=int, nargs="+", default=[10, 20])
@@ -177,9 +179,12 @@ def main() -> None:
     )
     cases = []
     for task in TRAIN_TASKS:
-        episodes = sorted((args.data_dir / "val" / task).glob("episode*"))
+        episodes = sorted(
+            (args.data_dir / args.split / task).glob("episode*"),
+            key=lambda path: int(path.name.removeprefix("episode")),
+        )
         if len(episodes) < 2:
-            raise ValueError(f"Need two validation episodes for {task}")
+            raise ValueError(f"Need two {args.split} episodes for {task}")
         instruction = (episodes[0] / "instruction.txt").read_text().strip()
         rollout(evaluator, "seen", f"{task}/{episodes[0].name}", load_prepared_episode(episodes[0]),
                 load_prepared_episode(episodes[1]), instruction, args.max_chunks, args.seed, cases)
@@ -208,6 +213,7 @@ def main() -> None:
     args.output_dir.mkdir(parents=True)
     summary = summarize(cases)
     summary["checkpoint_dir"] = str(args.checkpoint_dir)
+    summary["seen_split"] = args.split
     summary["seconds"] = time.monotonic() - start
     write_json(args.output_dir / "cases.json", cases)
     write_json(args.output_dir / "summary.json", summary)
