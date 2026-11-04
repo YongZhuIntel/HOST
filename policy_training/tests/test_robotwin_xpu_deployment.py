@@ -325,6 +325,17 @@ class RobotwinDeploymentTests(unittest.TestCase):
         # Two remaining expert frames; the last (arm=1 on 6 of 12 arm joints) fills the tail.
         self.assertAlmostEqual(metrics["mae_hold"], 23 / 24 * 0.5)
 
+    def test_openloop_path_metric_is_speed_invariant(self):
+        qpos = np.zeros((100, 14), dtype=np.float32)
+        qpos[:, :6] = (np.arange(100) * 0.01)[:, None]        # steady arm motion
+        # The prediction covers 48 frames of the path in 24 points (2x the default span).
+        predicted = qpos[np.rint(np.linspace(10, 58, 24)).astype(int)]
+        metrics = chunk_metrics(predicted, qpos, t=10, spans=range(12, 49))
+        self.assertGreater(metrics["mae_model"], 0.05)          # fixed 24-frame target disagrees
+        self.assertAlmostEqual(metrics["path_mae_model"], 0.0, places=6)
+        self.assertEqual(metrics["path_span"], 48)
+        self.assertGreater(metrics["path_mae_hold"], 0.0)       # hold still has to explain motion
+
     def test_openloop_summary_gates_on_seen_tasks(self):
         cases = [
             {"group": "seen", "observed": "a/ep45", "t": 0, "mae_model": 0.1, "mae_hold": 0.2, "pred_motion": 0, "expert_motion": 0,
