@@ -13,7 +13,9 @@
 #   bash policy_training/scripts/run_robotwin_xpu_overfit.sh
 # Overridable: OVERFIT_DATA_DIR, OVERFIT_RUN_DIR, OVERFIT_STEPS, OVERFIT_LR,
 #              ACTION_MODE (qpos_delta|absolute), QPOS_ENCODER_INIT (random|neutral|released),
-#              PROPRIO_LR_SCALE, BASELINE_CHECKPOINT (empty skips the baseline evaluation).
+#              PROPRIO_LR_SCALE, LORA_RANK (action-expert LoRA, 0 disables),
+#              MAX_SKIPPED (rare action-loss spikes skipped before aborting),
+#              BASELINE_CHECKPOINT (empty skips the baseline evaluation).
 # The first run (absolute qpos, neutral init, lr 1e-4) is the reference result on the same
 # 8 episodes: /llm/models/HOST/robotwin_overfit_20261102_154003/openloop_overfit.
 set -euo pipefail
@@ -36,6 +38,8 @@ LR="${OVERFIT_LR:-1e-4}"
 ACTION_MODE="${ACTION_MODE:-qpos_delta}"
 QPOS_ENCODER_INIT="${QPOS_ENCODER_INIT:-random}"
 PROPRIO_LR_SCALE="${PROPRIO_LR_SCALE:-1}"
+LORA_RANK="${LORA_RANK:-32}"
+MAX_SKIPPED="${MAX_SKIPPED:-8}"
 BASELINE_CHECKPOINT="${BASELINE_CHECKPOINT-}"
 LOG_DIR="${RUN_DIR}/logs"
 mkdir -p "$LOG_DIR"
@@ -49,7 +53,9 @@ step() {
 }
 
 echo "data=${DATA_DIR} run=${RUN_DIR} steps=${STEPS} lr=${LR} action=${ACTION_MODE}" \
-    "qpos_init=${QPOS_ENCODER_INIT} proprio_lr_scale=${PROPRIO_LR_SCALE} baseline=${BASELINE_CHECKPOINT:-none}" \
+    "qpos_init=${QPOS_ENCODER_INIT} proprio_lr_scale=${PROPRIO_LR_SCALE} lora_rank=${LORA_RANK}" \
+    "max_skipped=${MAX_SKIPPED}" \
+    "baseline=${BASELINE_CHECKPOINT:-none}" \
     | tee "${LOG_DIR}/run.log"
 
 if [[ ! -d "$DATA_DIR" ]]; then
@@ -76,7 +82,9 @@ step 3_train python "${SCRIPTS}/train_robotwin_xpu_stage1.py" \
     --learning-rate "$LR" \
     --action-mode "$ACTION_MODE" \
     --qpos-encoder-init "$QPOS_ENCODER_INIT" \
-    --proprio-lr-scale "$PROPRIO_LR_SCALE"
+    --proprio-lr-scale "$PROPRIO_LR_SCALE" \
+    --lora-rank "$LORA_RANK" \
+    --max-skipped-microbatches "$MAX_SKIPPED"
 
 printf -v STEP_DIR "%s/train/step_%d" "$RUN_DIR" "$STEPS"
 step 4_openloop_overfit python "${SCRIPTS}/evaluate_robotwin_xpu_openloop.py" \

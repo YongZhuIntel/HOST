@@ -45,6 +45,7 @@ from action_utils import (
 )
 from self_grounded_prediction.datasets.custom.mydatasets import CustomDataset
 from self_grounded_prediction.models.wan22.helpers.loader import load_wan22_text_encoder
+from self_grounded_prediction.models.wan22.lora import ActionLoRA
 from self_grounded_prediction.utils.pytorch_utils import resolve_torch_device
 from self_grounded_prediction.utils.video_io import save_mp4
 from scipy.spatial.transform import Rotation as _SciRotation
@@ -252,6 +253,7 @@ class SelfGroundedPredictorEval:
         logger.info("[SelfGroundedPredictorEval] Loading checkpoint: %s", ckpt_path)
         self.model.load_checkpoint(ckpt_path)
         self.model.eval()
+        self.action_lora = self._attach_action_lora(checkpoint_dir, cfg.get("action_lora"))
 
         # ---- Normalization params ----
         self.norm_low, self.norm_high = load_action_norm_bounds(
@@ -339,6 +341,7 @@ class SelfGroundedPredictorEval:
         self.task_video_loaded = False
         self._task_frames = None
         self._task_raw_indices = None  # filtered idx → raw frame idx mapping
+        self._task_aligned_progress = None  # per-frame DTW progress of the task video (oracle mode)
         self.task_total_frames = None
         self.predicted_task_frame_idx = None
         self.current_sampled_indices = None
@@ -472,11 +475,33 @@ class SelfGroundedPredictorEval:
                     json_path,
                 )
 
+    def _attach_action_lora(self, checkpoint_dir: str, lora_cfg):
+        """Attach the action-expert LoRA saved next to the weights, as recorded in config."""
+        path = osp.join(checkpoint_dir, "action_lora.pt")
+        if lora_cfg is None:
+            if osp.exists(path):
+                raise ValueError(f"{path} exists but config.yaml has no action_lora entry")
+            return None
+        if not osp.isfile(path):
+            raise FileNotFoundError(f"config.yaml enables action_lora but {path} is missing")
+        lora = ActionLoRA.load(self.model.action_expert, path, device=self.device)
+        expected = OmegaConf.to_container(lora_cfg, resolve=True) if OmegaConf.is_config(lora_cfg) else lora_cfg
+        if lora.config != expected:
+            raise ValueError(f"action_lora.pt config {lora.config} does not match config.yaml")
+        lora.eval()
+        logger.info("[SelfGroundedPredictorEval] Attached action LoRA: %s", lora.config)
+        return lora.attach()
+
     def set_task_video_frames(
         self,
         frames_by_view: dict[str, Sequence[np.ndarray | Image.Image]],
+        aligned_progress: Optional[Sequence[float]] = None,
     ):
-        """Set a task video from decoded RGB frames keyed by configured view."""
+        """Set a task video from decoded RGB frames keyed by configured view.
+
+        aligned_progress: optional per-frame DTW progress in [0, 1] (same reference as the
+        observed episode), required for `infer_real(oracle_progress=...)` diagnostics.
+        """
         if self.remove_static_frames:
             raise ValueError(
                 "Static-frame filtering requires episode action JSON; "
@@ -525,7 +550,14 @@ class SelfGroundedPredictorEval:
                 resized_frames.append(image.resize((w_t, h_t), Image.BILINEAR))
             view_frames.append(resized_frames)
 
+        if aligned_progress is not None and len(aligned_progress) != frame_count:
+            raise ValueError(
+                f"aligned_progress has {len(aligned_progress)} values for {frame_count} frames"
+            )
         self.reset()
+        self._task_aligned_progress = (
+            None if aligned_progress is None else np.asarray(aligned_progress, dtype=float)
+        )
         self._task_frames = view_frames
         self.task_total_frames = frame_count
         self.task_video_loaded = True
@@ -534,6 +566,25 @@ class SelfGroundedPredictorEval:
             "[set_task_video_frames] Loaded %d frames x %d views from arrays",
             frame_count, len(self.views),
         )
+
+    def _nearest_task_frame(self, progress: float) -> int:
+        if self._task_aligned_progress is None:
+            raise RuntimeError("oracle_progress requires set_task_video_frames(aligned_progress=...)")
+        return int(np.argmin(np.abs(self._task_aligned_progress - float(progress))))
+
+    def _oracle_progress_override(self, oracle_progress: Sequence[float]) -> torch.Tensor:
+        """[start, end] window-relative progress in [-1, 1] for DTW-aligned chunk progress.
+
+        Training labels mark where the agent chunk's start/end fall among the window's
+        video frames; predictions are decoded the same way (index = (p + 1) / 2 * (T - 1)).
+        """
+        video_indices = np.asarray(self.current_video_indices)
+        span = max(len(video_indices) - 1, 1)
+        values = []
+        for progress in oracle_progress:
+            position = int(np.argmin(np.abs(video_indices - self._nearest_task_frame(progress))))
+            values.append(2.0 * position / span - 1.0)
+        return torch.tensor(values, dtype=torch.float32)
 
     def _get_task_video_window(self, max_frames: int) -> Optional[torch.Tensor]:
         """Sample a window from loaded task video and build tensor.
@@ -973,6 +1024,7 @@ class SelfGroundedPredictorEval:
         gt_progress_list: Optional[dict] = None,
         current_agent_idx: Optional[int] = None,
         gt_action_chunk: Optional[np.ndarray] = None,
+        oracle_progress: Optional[Sequence[float]] = None,
     ) -> dict:
         """Main inference entry point. Takes raw sensor data, returns denormalized action.
 
@@ -1019,6 +1071,9 @@ class SelfGroundedPredictorEval:
                 )
             n_views = len(self.views)
             max_frames = self.task_max_frames[n_views][1]
+            if oracle_progress is not None:
+                # Place the window where perfect progress tracking would have put it.
+                self.predicted_task_frame_idx = self._nearest_task_frame(oracle_progress[0])
             task_video_tensor = self._get_task_video_window(max_frames)
             # Build multi-view PIL frames for visualization (all video_indices frames)
             if visualize and self._task_frames is not None:
@@ -1073,10 +1128,17 @@ class SelfGroundedPredictorEval:
             seed=seed,
             test_action_with_infer_action=False,
             task_video_dropped=task_video_dropped,
+            progress_override=(
+                None if oracle_progress is None else self._oracle_progress_override(oracle_progress)
+            ),
         )
 
         action_full = result["action"].cpu().numpy()  # [max_action_len, action_dim+2]
         action_normed = action_full[:, :len(self.norm_low)]
+        # Training targets are clipped to [-1, 1]; bound rare exploding outputs the same way.
+        if np.abs(action_normed).max() > 1.5:
+            logger.warning("Clamping out-of-range normalized actions (absmax %.3g)", np.abs(action_normed).max())
+        action_normed = np.clip(action_normed, -1.0, 1.0)
 
         # Phase 5: Denormalize (and convert relative→absolute if needed)
         if self.use_relative_action and joints is not None:

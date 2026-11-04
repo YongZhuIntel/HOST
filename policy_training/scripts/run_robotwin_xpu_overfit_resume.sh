@@ -4,14 +4,15 @@
 #   error plateaus               -> trainable capacity: add LoRA / unfreeze action-expert layers
 #
 # All training settings (data, learning rate, accumulation, action mode, initialization,
-# encoder learning-rate scale, offload, safety limit) are read from the checkpoint's
+# encoder learning-rate scale, LoRA, offload, safety limit) are read from the checkpoint's
 # config.yaml, because resume rejects any mismatch.
 #
 # Usage (inside test-image_zy_b8.1_conda):
 #   conda activate HOST_Policy
 #   cd /llm/zhuyong/vla/HOST
 #   bash policy_training/scripts/run_robotwin_xpu_overfit_resume.sh
-# Overridable: RESUME_FROM (a train/step_N directory), EXTRA_STEPS (default 200).
+# Overridable: RESUME_FROM (a train/step_N directory), EXTRA_STEPS (default 200),
+#              MAX_SKIPPED (rare action-loss spikes skipped before aborting, default 8).
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -26,6 +27,7 @@ fi
 SCRIPTS=policy_training/scripts
 RESUME_FROM="${RESUME_FROM:-/llm/models/HOST/robotwin_overfit_20261103_111824/train/step_200}"
 EXTRA_STEPS="${EXTRA_STEPS:-200}"
+MAX_SKIPPED="${MAX_SKIPPED:-8}"
 if [[ ! -f "${RESUME_FROM}/complete.json" || ! -f "${RESUME_FROM}/training_state.pt" ]]; then
     echo "Not a complete resumable checkpoint: ${RESUME_FROM}" >&2
     exit 1
@@ -48,6 +50,8 @@ values = {
     "PROPRIO_LR_SCALE": config.get("proprio_lr_scale", 1.0),
     "MAX_ACTION_LOSS": config.max_action_loss,
     "OFFLOAD": "--activation-offload" if config.activation_offload else "--no-activation-offload",
+    "LORA_RANK": (config.get("action_lora") or {}).get("rank", 0),
+    "LORA_ALPHA": (config.get("action_lora") or {}).get("alpha", 0.0),
 }
 for name, value in values.items():
     print(f"{name}={shlex.quote(str(value))}")
@@ -70,7 +74,7 @@ step() {
 
 echo "resume=${RESUME_FROM} steps=${START_STEP}->${TARGET_STEP} data=${DATA_DIR} lr=${LR}" \
     "accumulation=${ACCUMULATION} action=${ACTION_MODE} qpos_init=${QPOS_ENCODER_INIT}" \
-    "proprio_lr_scale=${PROPRIO_LR_SCALE}" | tee -a "${LOG_DIR}/run.log"
+    "proprio_lr_scale=${PROPRIO_LR_SCALE} lora_rank=${LORA_RANK}" | tee -a "${LOG_DIR}/run.log"
 
 # Save only the final step (each checkpoint is ~16 GB).
 step "resume_train_step${TARGET_STEP}" python "${SCRIPTS}/train_robotwin_xpu_stage1.py" \
@@ -85,6 +89,8 @@ step "resume_train_step${TARGET_STEP}" python "${SCRIPTS}/train_robotwin_xpu_sta
     --qpos-encoder-init "$QPOS_ENCODER_INIT" \
     --proprio-lr-scale "$PROPRIO_LR_SCALE" \
     --max-action-loss "$MAX_ACTION_LOSS" \
+    --lora-rank "$LORA_RANK" --lora-alpha "$LORA_ALPHA" \
+    --max-skipped-microbatches "$MAX_SKIPPED" \
     "$OFFLOAD"
 
 step "openloop_overfit_step${TARGET_STEP}" python "${SCRIPTS}/evaluate_robotwin_xpu_openloop.py" \

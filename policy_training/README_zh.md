@@ -317,6 +317,32 @@ reserved 19.01 GiB。保存的编码器 14 个有效输入列共 57344 个权重
 未出现 loss 尖峰（最大微批次动作 loss 4.9），qpos 编码器梯度为 0.03–0.06，
 清零初始化时约为 0.016。
 
+**动作专家 LoRA（需显式开启）。** 使用 `qpos_delta` + `random` 在同样 8 个回合上续训 200 步，
+手臂误差只从 0.200 降到 0.183，动作 loss 在约 0.21 处平台化，静止片段仍有约 0.14 弧度误差。
+`--lora-rank R`（alpha 用 `--lora-alpha` 设置，默认 `2R`）给动作专家每个 block 的线性层
+（自注意力、文本交叉注意力、演示视频交叉注意力的 q/k/v/o，以及 FFN 两层）加低秩适配器，
+block 本身仍冻结。适配器以前向钩子方式叠加在层输出上，不合并进 bf16 权重，以免小幅更新被舍入
+掉。适配器保存为 `step_N/action_lora.pt`，权重文件格式不变，并在 `config.yaml` 中记录为
+`action_lora`；评估器（因此 server 也一样）会自动挂载，文件缺失或配置不一致时直接报错。
+rank 32 在 420 个层上新增 6100 万参数（共 9300 万可训练），峰值 allocated 19.5 GiB /
+reserved 20.0 GiB，每步（4 个微批次）约 27 秒。`run_robotwin_xpu_overfit.sh` 默认
+`LORA_RANK=32`；续训脚本从 checkpoint 中读取 LoRA 设置。
+
+**偶发的动作 loss 尖峰。** 第一次 rank 32 过拟合训练前 40 步正常（loss 约 1），第 41 步某个
+微批次的动作 loss 达到 1.6e7。用相同种子重跑，前 40 步 loss 一致到小数点后约 3 位，但 60 步
+内再未出现尖峰（最大 4.9）。说明爆炸由 XPU 运行间的数值噪声触发，而不是权重逐渐变坏；具体
+是哪一层尚未定位。因此新增三项保护：
+
+- `--max-skipped-microbatches N`（默认 0，仍为原来的直接中止）：动作 loss 超过
+  `--max-action-loss` 的微批次最多跳过 N 个（不做反向传播），再出现就中止。跳过记录写入
+  `training_report.json`，并在 `metrics.jsonl` 中逐步记录。过拟合和续训脚本默认
+  `MAX_SKIPPED=8`。
+- 前 3 次尖峰各保存为 `spike_case_step<N>_<k>.pt`（约 340 MB：样本、随机数状态、可训练参数和
+  LoRA）。`scripts/replay_robotwin_xpu_spike.py --case ... --output-dir ...` 会还原该状态，
+  分别以训练时状态、关闭全部 LoRA、逐组关闭 LoRA 回放该样本，并把动作专家逐层输出幅度写入
+  `replay.json`。回放一个已保存现场时复现出了原动作 loss（4.903 对 4.900）。
+- 评估器把归一化动作输出截断到训练目标的范围 [-1, 1]，输出超过 1.5 时打印警告。
+
 诊断脚本 `scripts/diagnose_robotwin_xpu_actions.py` 可保存固定样本/RNG 和逐层数值。
 使用 `--neutral-qpos-encoder` 做中性初始化消融，或 `--replay /path/to/case_1.pt`
 比较精度/SDPA/输入条件消融；每次须指定新的 `--output-dir`。

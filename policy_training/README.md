@@ -329,6 +329,36 @@ barely saw its own state. Two options address this:
 no loss spike (max microbatch action loss 4.9) and qpos-encoder gradients of 0.03–0.06, up from
 ~0.016 with neutral initialization.
 
+**Action-expert LoRA (opt-in).** With `qpos_delta` + `random`, 200 more steps on the same 8
+episodes only moved arm MAE from 0.200 to 0.183 and the action loss plateaued near 0.21, with a
+~0.14 rad error even on static segments. `--lora-rank R` (alpha via `--lora-alpha`, default `2R`)
+adds low-rank adapters to every action-expert block linear (self, text-cross and task-video-cross
+attention q/k/v/o, both FFN layers) while the blocks stay frozen. Adapters run as forward hooks
+and are never merged into the bf16 weights, where small updates would round away. They are saved
+as `step_N/action_lora.pt` next to the unchanged weight file and recorded as `action_lora` in
+`config.yaml`; the evaluator (and so the server) attaches them and rejects a missing or mismatched
+file. Rank 32 adds 61M parameters over 420 layers (93M trainable in total), peak allocated
+19.5 GiB / reserved 20.0 GiB, ~27 s per 4-microbatch step. `run_robotwin_xpu_overfit.sh`
+defaults to `LORA_RANK=32`; the resume script reads the LoRA settings from the checkpoint.
+
+**Rare action-loss spikes.** The first rank-32 overfit run trained normally (loss ~1) until one
+microbatch at step 41 reached an action loss of 1.6e7. Rerunning with the same seed matched the
+first 40 steps to about three decimals yet never spiked in 60 steps (max 4.9), so the explosion
+is triggered by run-to-run XPU numerical noise rather than by drifting weights. The cause is not
+yet located. Three safeguards follow:
+
+- `--max-skipped-microbatches N` (default 0 keeps the old abort) drops up to N microbatches
+  over `--max-action-loss` without a backward pass and aborts on the next one. Skips are listed
+  in `training_report.json` and per step in `metrics.jsonl`. The overfit and resume scripts
+  default to `MAX_SKIPPED=8`.
+- Each of the first three spikes is saved as `spike_case_step<N>_<k>.pt` (~340 MB: sample, RNG,
+  trainable tensors and LoRA). `scripts/replay_robotwin_xpu_spike.py --case ... --output-dir ...`
+  rebuilds that state and replays the sample as trained, with LoRA off, and with each LoRA group
+  off, recording per-layer action-expert magnitudes in `replay.json`. A replay of a saved case
+  reproduced its action loss (4.903 vs 4.900).
+- The evaluator clamps normalized action outputs to [-1, 1], the training-target range, and
+  warns when an output exceeds 1.5.
+
 `scripts/diagnose_robotwin_xpu_actions.py` records fixed samples/RNG and per-layer values.
 Use `--neutral-qpos-encoder` for neutral-encoder ablation or `--replay /path/to/case_1.pt`
 for precision/backend/input ablations; always supply a fresh `--output-dir`.

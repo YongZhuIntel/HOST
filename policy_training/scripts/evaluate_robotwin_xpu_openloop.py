@@ -134,7 +134,9 @@ def load_prepared_episode(episode: Path):
     }
     if any(len(view_frames) != len(qpos) for view_frames in frames.values()):
         raise ValueError(f"Frame/qpos length mismatch in {episode}")
-    return qpos, frames
+    aligned = json.loads((episode / "info_dtw.json").read_text())["aligned_progress"]
+    progress = np.array([aligned[str(index)] for index in range(len(qpos))], dtype=float)
+    return qpos, frames, progress
 
 
 def load_raw_episode(path: Path, source_fps: int, target_fps: int):
@@ -149,22 +151,28 @@ def load_raw_episode(path: Path, source_fps: int, target_fps: int):
 
         head, left, right = decode("head_camera"), decode("left_camera"), decode("right_camera")
     wrist = [np.concatenate(pair, axis=1) for pair in zip(left, right)]
-    return qpos, {VIEWS[0]: head, VIEWS[1]: wrist}
+    return qpos, {VIEWS[0]: head, VIEWS[1]: wrist}, None  # no DTW progress for raw episodes
 
 
-def rollout(evaluator, group, name, observed, demo, instruction, max_chunks, seed, cases, observed_name=None):
-    qpos, frames = observed
+def rollout(evaluator, group, name, observed, demo, instruction, max_chunks, seed, cases,
+            observed_name=None, oracle=False):
+    qpos, frames, progress = observed
     train_cfg = evaluator.config.data.train
     horizon = evaluator.max_action_len
     spans = range(max(1, int(horizon * train_cfg.sampling_interval_min_mult)),
                   int(horizon * train_cfg.sampling_interval_max_mult) + 1)
-    evaluator.set_task_video_frames(demo[1])
+    evaluator.set_task_video_frames(demo[1], aligned_progress=demo[2] if oracle else None)
     for chunk, t in enumerate(range(0, len(qpos) - 1, evaluator.max_action_len)):
         if chunk >= max_chunks:
             break
+        # Oracle: DTW progress of this chunk's start and nominal end frame.
+        oracle_progress = None if not oracle else (
+            progress[t], progress[min(t + horizon, len(qpos) - 1)]
+        )
         result = evaluator.infer_real(
             observations={view: frames[view][t] for view in VIEWS},
             joints=joints_dict(qpos[t]), instruction=instruction, seed=seed,
+            oracle_progress=oracle_progress,
         )
         case = {
             "group": group, "case": name, "observed": observed_name or name, "t": t,
@@ -197,6 +205,9 @@ def main() -> None:
     parser.add_argument("--checkpoint-step", type=int)
     parser.add_argument("--max-chunks", type=int, default=6, help="Chunks scored per episode")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--oracle-progress", action="store_true",
+                        help="Diagnostic: feed DTW ground-truth progress instead of predicting it "
+                             "(seen group only; held-out raw episodes have no DTW labels)")
     args = parser.parse_args()
     if args.output_dir.exists():
         raise FileExistsError(f"Output already exists: {args.output_dir}")
@@ -225,14 +236,15 @@ def main() -> None:
             raise ValueError(f"Need two {args.split} episodes for {task}")
         instruction = (episodes[0] / "instruction.txt").read_text().strip()
         rollout(evaluator, "seen", f"{task}/{episodes[0].name}", load_prepared_episode(episodes[0]),
-                load_prepared_episode(episodes[1]), instruction, args.max_chunks, args.seed, cases)
+                load_prepared_episode(episodes[1]), instruction, args.max_chunks, args.seed, cases,
+                oracle=args.oracle_progress)
 
     heldout = lambda episode: load_raw_episode(
         args.heldout_dir / "data" / f"episode{episode}.hdf5", args.source_fps, args.target_fps,
     )
     heldout_task = args.heldout_dir.parent.name
     demo = heldout(args.heldout_demo_episode)
-    for episode in args.heldout_episodes:
+    for episode in [] if args.oracle_progress else args.heldout_episodes:
         instruction = json.loads(
             (args.heldout_dir / "instructions" / f"episode{episode}.json").read_text()
         )["seen"][0]
@@ -252,6 +264,7 @@ def main() -> None:
     summary = summarize(cases)
     summary["checkpoint_dir"] = str(args.checkpoint_dir)
     summary["seen_split"] = args.split
+    summary["oracle_progress"] = args.oracle_progress
     summary["seconds"] = time.monotonic() - start
     write_json(args.output_dir / "cases.json", cases)
     write_json(args.output_dir / "summary.json", summary)
