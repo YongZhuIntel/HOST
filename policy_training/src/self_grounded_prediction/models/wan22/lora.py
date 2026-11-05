@@ -1,4 +1,4 @@
-"""Low-rank adapters for the action expert, applied as forward hooks.
+"""Low-rank adapters for the DiT experts' blocks, applied as forward hooks.
 
 Adapters are kept outside the model, so the model's parameters, state_dict and checkpoint
 format are unchanged and base weights stay exactly as loaded. The low-rank update is added
@@ -14,8 +14,8 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
-# Linear layers inside each action-expert block (self, text-cross and task-video-cross
-# attention projections and both FFN layers).
+# Linear layers inside each expert block (self, text-cross and task-video-cross attention
+# projections and both FFN layers). Action and video experts share the DiTBlock layout.
 DEFAULT_TARGETS = (
     "self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o",
     "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o",
@@ -37,19 +37,23 @@ class LoRAAdapter(nn.Module):
         return F.linear(F.linear(x, self.lora_A.to(x.dtype)), self.lora_B.to(x.dtype)) * self.scale
 
 
-class ActionLoRA(nn.Module):
-    """Adapters for `blocks.<i>.<target>` linears of an action expert, keyed by module path."""
+# Config key (and `<key>.pt` file next to the weights) -> model attribute holding the expert.
+LORA_EXPERTS = {"action_lora": "action_expert", "video_lora": "video_expert"}
+
+
+class BlockLoRA(nn.Module):
+    """Adapters for `blocks.<i>.<target>` linears of an expert, keyed by module path."""
 
     DEFAULT_TARGETS = DEFAULT_TARGETS
 
-    def __init__(self, action_expert: nn.Module, rank: int, alpha: float, targets=DEFAULT_TARGETS):
+    def __init__(self, expert: nn.Module, rank: int, alpha: float, targets=DEFAULT_TARGETS):
         super().__init__()
         if rank < 1 or alpha <= 0:
             raise ValueError("LoRA rank must be >= 1 and alpha > 0")
         self.config = {"rank": int(rank), "alpha": float(alpha), "targets": list(targets)}
         self.adapters = nn.ModuleDict()
         self._modules_by_key = {}
-        for index, block in enumerate(action_expert.blocks):
+        for index, block in enumerate(expert.blocks):
             for target in targets:
                 try:
                     module = block.get_submodule(target)
@@ -64,7 +68,7 @@ class ActionLoRA(nn.Module):
             raise ValueError(f"No LoRA targets found for {targets}")
         self._handles = []
 
-    def attach(self) -> "ActionLoRA":
+    def attach(self) -> "BlockLoRA":
         if self._handles:
             raise RuntimeError("LoRA adapters are already attached")
         for key, module in self._modules_by_key.items():
@@ -83,9 +87,9 @@ class ActionLoRA(nn.Module):
         torch.save({"config": self.config, "state_dict": self.state_dict()}, path)
 
     @classmethod
-    def load(cls, action_expert: nn.Module, path: Path, device=None) -> "ActionLoRA":
+    def load(cls, expert: nn.Module, path: Path, device=None) -> "BlockLoRA":
         payload = torch.load(path, map_location="cpu", weights_only=True)
         config = payload["config"]
-        lora = cls(action_expert, config["rank"], config["alpha"], config["targets"])
+        lora = cls(expert, config["rank"], config["alpha"], config["targets"])
         lora.load_state_dict(payload["state_dict"], strict=True)
         return lora.to(device) if device is not None else lora

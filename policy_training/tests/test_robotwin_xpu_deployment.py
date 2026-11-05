@@ -29,7 +29,7 @@ from prepare_robotwin_xpu_data import DELTA_KEYS, qpos_delta_norm_fields
 from action_utils import add_qpos_reference, denormalize_action, load_action_norm_bounds, qpos_delta_columns
 from self_grounded_prediction.datasets.custom.joint_action_mapping_norms import build_norm_vectors
 from self_grounded_prediction.datasets.custom.mydatasets import CustomDataset
-from self_grounded_prediction.models.wan22.lora import ActionLoRA, DEFAULT_TARGETS
+from self_grounded_prediction.models.wan22.lora import LORA_EXPERTS, BlockLoRA, DEFAULT_TARGETS
 from self_grounded_prediction.models.wan22.wan_video_dit import DiTBlock
 from evaluate_robotwin_xpu_openloop import chunk_metrics, joints_dict, summarize
 
@@ -516,10 +516,10 @@ class RobotwinDeploymentTests(unittest.TestCase):
         return expert
 
     def test_lora_targets_every_block_linear_and_skips_missing_task_video(self):
-        self.assertEqual(len(ActionLoRA(self._tiny_action_expert(), 4, 8).adapters), 2 * len(DEFAULT_TARGETS))
-        self.assertEqual(len(ActionLoRA(self._tiny_action_expert(False), 4, 8).adapters), 2 * 10)
+        self.assertEqual(len(BlockLoRA(self._tiny_action_expert(), 4, 8).adapters), 2 * len(DEFAULT_TARGETS))
+        self.assertEqual(len(BlockLoRA(self._tiny_action_expert(False), 4, 8).adapters), 2 * 10)
         with self.assertRaisesRegex(ValueError, "rank"):
-            ActionLoRA(self._tiny_action_expert(), 0, 8)
+            BlockLoRA(self._tiny_action_expert(), 0, 8)
 
     def test_lora_adds_low_rank_update_without_touching_base_weights(self):
         expert = self._tiny_action_expert()
@@ -527,7 +527,7 @@ class RobotwinDeploymentTests(unittest.TestCase):
         weight = layer.weight.detach().clone()
         x = torch.randn(3, 24)
         reference = layer(x)
-        lora = ActionLoRA(expert, rank=4, alpha=8).attach()
+        lora = BlockLoRA(expert, rank=4, alpha=8).attach()
         torch.testing.assert_close(layer(x), reference)             # B starts at zero
         adapter = lora.adapters["blocks__0__task_video_cross_attn__k"]
         with torch.no_grad():
@@ -542,7 +542,7 @@ class RobotwinDeploymentTests(unittest.TestCase):
     def test_lora_trains_only_adapters_when_base_is_frozen(self):
         expert = self._tiny_action_expert()
         expert.requires_grad_(False)
-        lora = ActionLoRA(expert, rank=4, alpha=8).attach()
+        lora = BlockLoRA(expert, rank=4, alpha=8).attach()
         expert.blocks[1].ffn(torch.randn(5, 16)).sum().backward()
         adapter = lora.adapters["blocks__1__ffn__0"]
         self.assertIsNotNone(adapter.lora_B.grad)
@@ -551,41 +551,50 @@ class RobotwinDeploymentTests(unittest.TestCase):
 
     def test_lora_save_load_round_trip_and_evaluator_checks(self):
         expert = self._tiny_action_expert()
-        lora = ActionLoRA(expert, rank=4, alpha=8)
+        lora = BlockLoRA(expert, rank=4, alpha=8)
         with torch.no_grad():
             for parameter in lora.parameters():
                 parameter.normal_()
         lora.save(self.root / "action_lora.pt")
-        loaded = ActionLoRA.load(self._tiny_action_expert(), self.root / "action_lora.pt")
+        loaded = BlockLoRA.load(self._tiny_action_expert(), self.root / "action_lora.pt")
         self.assertEqual(loaded.config, lora.config)
         for name, value in lora.state_dict().items():
             torch.testing.assert_close(loaded.state_dict()[name], value)
 
         evaluator = SimpleNamespace(model=SimpleNamespace(action_expert=self._tiny_action_expert()), device="cpu")
-        attach = SelfGroundedPredictorEval._attach_action_lora
-        attached = attach(evaluator, str(self.root), lora.config)
+        attach = lambda cfg: SelfGroundedPredictorEval._attach_lora(evaluator, str(self.root), "action_lora", cfg)
+        attached = attach(lora.config)
         self.assertEqual(attached.config, lora.config)
         with self.assertRaisesRegex(ValueError, "does not match"):
-            attach(evaluator, str(self.root), {**lora.config, "rank": 8})
+            attach({**lora.config, "rank": 8})
         with self.assertRaisesRegex(ValueError, "no action_lora"):
-            attach(evaluator, str(self.root), None)
+            attach(None)
         (self.root / "action_lora.pt").unlink()
-        self.assertIsNone(attach(evaluator, str(self.root), None))
+        self.assertIsNone(attach(None))
         with self.assertRaises(FileNotFoundError):
-            attach(evaluator, str(self.root), lora.config)
+            attach(lora.config)
+        # The video LoRA file is looked up independently and loads onto the video expert.
+        lora.save(self.root / "video_lora.pt")
+        evaluator.model.video_expert = self._tiny_action_expert()
+        video = SelfGroundedPredictorEval._attach_lora(evaluator, str(self.root), "video_lora", lora.config)
+        self.assertEqual(len(video.adapters), len(lora.adapters))
+        self.assertEqual(set(LORA_EXPERTS), {"action_lora", "video_lora"})
 
     def test_optimizer_adds_lora_group(self):
         model = torch.nn.Module()
         model.proprio_encoder = torch.nn.Linear(20, 8)
         model.head = torch.nn.Linear(8, 8)
-        lora = ActionLoRA(self._tiny_action_expert(), rank=4, alpha=8)
-        optimizer = build_optimizer(model, 1e-4, 1.0, lora)
-        self.assertEqual(len(optimizer.param_groups), 3)
+        lora = BlockLoRA(self._tiny_action_expert(), rank=4, alpha=8)
+        video = BlockLoRA(self._tiny_action_expert(), rank=2, alpha=4)
+        optimizer = build_optimizer(model, 1e-4, 1.0, [lora, video])
+        self.assertEqual(len(optimizer.param_groups), 4)
         self.assertEqual({id(p) for p in optimizer.param_groups[2]["params"]},
                          {id(p) for p in lora.parameters()})
+        self.assertEqual({id(p) for p in optimizer.param_groups[3]["params"]},
+                         {id(p) for p in video.parameters()})
 
     def test_lora_keys_map_to_replay_groups(self):
-        lora = ActionLoRA(self._tiny_action_expert(), rank=4, alpha=8)
+        lora = BlockLoRA(self._tiny_action_expert(), rank=4, alpha=8)
         groups = {lora_group(key) for key in lora.adapters}
         self.assertEqual(groups, set(LORA_GROUPS))
 
@@ -594,13 +603,14 @@ class RobotwinDeploymentTests(unittest.TestCase):
         model = torch.nn.Module()
         model.frozen = torch.nn.Linear(4, 4).requires_grad_(False)
         model.head = torch.nn.Linear(4, 2)
-        lora = ActionLoRA(self._tiny_action_expert(), rank=4, alpha=8)
+        lora = BlockLoRA(self._tiny_action_expert(), rank=4, alpha=8)
         sample = {"proprio": torch.ones(1, 20)}
         rng = (torch.get_rng_state(), torch.get_rng_state())
-        dump_spike_case(self.root / "spike.pt", model, lora, OmegaConf.create({"a": 1}), sample, rng, 41, 1.6e7)
+        dump_spike_case(self.root / "spike.pt", model, {"action_lora": lora}, OmegaConf.create({"a": 1}),
+                        sample, rng, 41, 1.6e7)
         case = torch.load(self.root / "spike.pt", weights_only=False)
         self.assertEqual(set(case["trainable"]), {"head.weight", "head.bias"})
-        self.assertEqual(case["lora"]["config"], lora.config)
+        self.assertEqual(case["loras"]["action_lora"]["config"], lora.config)
         self.assertEqual((case["step"], case["config"]), (41, {"a": 1}))
         torch.testing.assert_close(case["sample"]["proprio"], sample["proprio"])
 

@@ -14,6 +14,8 @@
 # Overridable: OVERFIT_DATA_DIR, OVERFIT_RUN_DIR, OVERFIT_STEPS, OVERFIT_LR,
 #              ACTION_MODE (qpos_delta|absolute), QPOS_ENCODER_INIT (random|neutral|released),
 #              PROPRIO_LR_SCALE, LORA_RANK (action-expert LoRA, 0 disables),
+#              VIDEO_LORA_RANK (video-expert LoRA, 0 disables),
+#              FIXED_SPAN (1 trains every chunk over exactly 24 frames, 0 keeps 0.5x-2x spans),
 #              MAX_SKIPPED (rare action-loss spikes skipped before aborting),
 #              BASELINE_CHECKPOINT (empty skips the baseline evaluation).
 # The first run (absolute qpos, neutral init, lr 1e-4) is the reference result on the same
@@ -39,6 +41,8 @@ ACTION_MODE="${ACTION_MODE:-qpos_delta}"
 QPOS_ENCODER_INIT="${QPOS_ENCODER_INIT:-random}"
 PROPRIO_LR_SCALE="${PROPRIO_LR_SCALE:-1}"
 LORA_RANK="${LORA_RANK:-32}"
+VIDEO_LORA_RANK="${VIDEO_LORA_RANK:-16}"
+FIXED_SPAN="${FIXED_SPAN:-1}"
 MAX_SKIPPED="${MAX_SKIPPED:-8}"
 BASELINE_CHECKPOINT="${BASELINE_CHECKPOINT-}"
 LOG_DIR="${RUN_DIR}/logs"
@@ -54,7 +58,7 @@ step() {
 
 echo "data=${DATA_DIR} run=${RUN_DIR} steps=${STEPS} lr=${LR} action=${ACTION_MODE}" \
     "qpos_init=${QPOS_ENCODER_INIT} proprio_lr_scale=${PROPRIO_LR_SCALE} lora_rank=${LORA_RANK}" \
-    "max_skipped=${MAX_SKIPPED}" \
+    "video_lora_rank=${VIDEO_LORA_RANK} fixed_span=${FIXED_SPAN} max_skipped=${MAX_SKIPPED}" \
     "baseline=${BASELINE_CHECKPOINT:-none}" \
     | tee "${LOG_DIR}/run.log"
 
@@ -84,6 +88,8 @@ step 3_train python "${SCRIPTS}/train_robotwin_xpu_stage1.py" \
     --qpos-encoder-init "$QPOS_ENCODER_INIT" \
     --proprio-lr-scale "$PROPRIO_LR_SCALE" \
     --lora-rank "$LORA_RANK" \
+    --video-lora-rank "$VIDEO_LORA_RANK" \
+    $([[ "$FIXED_SPAN" == 1 ]] && echo --fixed-chunk-span) \
     --max-skipped-microbatches "$MAX_SKIPPED"
 
 printf -v STEP_DIR "%s/train/step_%d" "$RUN_DIR" "$STEPS"
@@ -92,8 +98,14 @@ step 4_openloop_overfit python "${SCRIPTS}/evaluate_robotwin_xpu_openloop.py" \
     --data-dir "$DATA_DIR" --split train \
     --output-dir "${RUN_DIR}/openloop_overfit"
 
+# Do predicted future frames beat copying the current frame? (actions follow these frames)
+step 5_video_check python "${SCRIPTS}/evaluate_robotwin_xpu_video.py" \
+    --checkpoint-dir "$STEP_DIR" \
+    --data-dir "$DATA_DIR" --split train \
+    --output-dir "${RUN_DIR}/video_check"
+
 if [[ -n "$BASELINE_CHECKPOINT" ]]; then
-    step 5_openloop_baseline python "${SCRIPTS}/evaluate_robotwin_xpu_openloop.py" \
+    step 6_openloop_baseline python "${SCRIPTS}/evaluate_robotwin_xpu_openloop.py" \
         --checkpoint-dir "$BASELINE_CHECKPOINT" \
         --data-dir "$DATA_DIR" --split train \
         --output-dir "${RUN_DIR}/openloop_baseline_step500"

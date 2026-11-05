@@ -52,6 +52,11 @@ values = {
     "OFFLOAD": "--activation-offload" if config.activation_offload else "--no-activation-offload",
     "LORA_RANK": (config.get("action_lora") or {}).get("rank", 0),
     "LORA_ALPHA": (config.get("action_lora") or {}).get("alpha", 0.0),
+    "VIDEO_LORA_RANK": (config.get("video_lora") or {}).get("rank", 0),
+    "VIDEO_LORA_ALPHA": (config.get("video_lora") or {}).get("alpha", 0.0),
+    "FIXED_SPAN_FLAG": "--fixed-chunk-span" if (
+        config.data.train.sampling_interval_min_mult == config.data.train.sampling_interval_max_mult == 1.0
+    ) else "",
 }
 for name, value in values.items():
     print(f"{name}={shlex.quote(str(value))}")
@@ -74,7 +79,8 @@ step() {
 
 echo "resume=${RESUME_FROM} steps=${START_STEP}->${TARGET_STEP} data=${DATA_DIR} lr=${LR}" \
     "accumulation=${ACCUMULATION} action=${ACTION_MODE} qpos_init=${QPOS_ENCODER_INIT}" \
-    "proprio_lr_scale=${PROPRIO_LR_SCALE} lora_rank=${LORA_RANK}" | tee -a "${LOG_DIR}/run.log"
+    "proprio_lr_scale=${PROPRIO_LR_SCALE} lora_rank=${LORA_RANK} video_lora_rank=${VIDEO_LORA_RANK}" \
+    | tee -a "${LOG_DIR}/run.log"
 
 # Save only the final step (each checkpoint is ~16 GB).
 step "resume_train_step${TARGET_STEP}" python "${SCRIPTS}/train_robotwin_xpu_stage1.py" \
@@ -90,6 +96,8 @@ step "resume_train_step${TARGET_STEP}" python "${SCRIPTS}/train_robotwin_xpu_sta
     --proprio-lr-scale "$PROPRIO_LR_SCALE" \
     --max-action-loss "$MAX_ACTION_LOSS" \
     --lora-rank "$LORA_RANK" --lora-alpha "$LORA_ALPHA" \
+    --video-lora-rank "$VIDEO_LORA_RANK" --video-lora-alpha "$VIDEO_LORA_ALPHA" \
+    ${FIXED_SPAN_FLAG:+"$FIXED_SPAN_FLAG"} \
     --max-skipped-microbatches "$MAX_SKIPPED" \
     "$OFFLOAD"
 
@@ -98,4 +106,10 @@ step "openloop_overfit_step${TARGET_STEP}" python "${SCRIPTS}/evaluate_robotwin_
     --data-dir "$DATA_DIR" --split train \
     --output-dir "${RUN_DIR}/openloop_overfit_step${TARGET_STEP}"
 
-echo "All steps finished. Results: ${RUN_DIR}/openloop_overfit_step${TARGET_STEP}" | tee -a "${LOG_DIR}/run.log"
+step "video_check_step${TARGET_STEP}" python "${SCRIPTS}/evaluate_robotwin_xpu_video.py" \
+    --checkpoint-dir "${TRAIN_DIR}/step_${TARGET_STEP}" \
+    --data-dir "$DATA_DIR" --split train \
+    --output-dir "${RUN_DIR}/video_check_step${TARGET_STEP}"
+
+echo "All steps finished. Results: ${RUN_DIR}/openloop_overfit_step${TARGET_STEP}," \
+    "${RUN_DIR}/video_check_step${TARGET_STEP}" | tee -a "${LOG_DIR}/run.log"

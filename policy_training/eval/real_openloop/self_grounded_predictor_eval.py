@@ -45,7 +45,7 @@ from action_utils import (
 )
 from self_grounded_prediction.datasets.custom.mydatasets import CustomDataset
 from self_grounded_prediction.models.wan22.helpers.loader import load_wan22_text_encoder
-from self_grounded_prediction.models.wan22.lora import ActionLoRA
+from self_grounded_prediction.models.wan22.lora import LORA_EXPERTS, BlockLoRA
 from self_grounded_prediction.utils.pytorch_utils import resolve_torch_device
 from self_grounded_prediction.utils.video_io import save_mp4
 from scipy.spatial.transform import Rotation as _SciRotation
@@ -253,7 +253,10 @@ class SelfGroundedPredictorEval:
         logger.info("[SelfGroundedPredictorEval] Loading checkpoint: %s", ckpt_path)
         self.model.load_checkpoint(ckpt_path)
         self.model.eval()
-        self.action_lora = self._attach_action_lora(checkpoint_dir, cfg.get("action_lora"))
+        self.loras = {
+            name: lora for name in LORA_EXPERTS
+            if (lora := self._attach_lora(checkpoint_dir, name, cfg.get(name))) is not None
+        }
 
         # ---- Normalization params ----
         self.norm_low, self.norm_high = load_action_norm_bounds(
@@ -475,21 +478,21 @@ class SelfGroundedPredictorEval:
                     json_path,
                 )
 
-    def _attach_action_lora(self, checkpoint_dir: str, lora_cfg):
-        """Attach the action-expert LoRA saved next to the weights, as recorded in config."""
-        path = osp.join(checkpoint_dir, "action_lora.pt")
+    def _attach_lora(self, checkpoint_dir: str, name: str, lora_cfg):
+        """Attach an expert LoRA saved next to the weights (`<name>.pt`), as recorded in config."""
+        path = osp.join(checkpoint_dir, f"{name}.pt")
         if lora_cfg is None:
             if osp.exists(path):
-                raise ValueError(f"{path} exists but config.yaml has no action_lora entry")
+                raise ValueError(f"{path} exists but config.yaml has no {name} entry")
             return None
         if not osp.isfile(path):
-            raise FileNotFoundError(f"config.yaml enables action_lora but {path} is missing")
-        lora = ActionLoRA.load(self.model.action_expert, path, device=self.device)
+            raise FileNotFoundError(f"config.yaml enables {name} but {path} is missing")
+        lora = BlockLoRA.load(getattr(self.model, LORA_EXPERTS[name]), path, device=self.device)
         expected = OmegaConf.to_container(lora_cfg, resolve=True) if OmegaConf.is_config(lora_cfg) else lora_cfg
         if lora.config != expected:
-            raise ValueError(f"action_lora.pt config {lora.config} does not match config.yaml")
+            raise ValueError(f"{name}.pt config {lora.config} does not match config.yaml")
         lora.eval()
-        logger.info("[SelfGroundedPredictorEval] Attached action LoRA: %s", lora.config)
+        logger.info("[SelfGroundedPredictorEval] Attached %s: %s", name, lora.config)
         return lora.attach()
 
     def set_task_video_frames(

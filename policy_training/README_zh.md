@@ -343,6 +343,31 @@ reserved 20.0 GiB，每步（4 个微批次）约 27 秒。`run_robotwin_xpu_ove
   `replay.json`。回放一个已保存现场时复现出了原动作 loss（4.903 对 4.900）。
 - 评估器把归一化动作输出截断到训练目标的范围 [-1, 1]，输出超过 1.5 时打印警告。
 
+**诊断结果与视频专家 LoRA。** rank 32 的动作 LoRA 只把过拟合路径误差从 0.163 降到 0.155
+（基线 0.041）。两项诊断都指向被冻结的视频专家：
+
+- `evaluate_robotwin_xpu_openloop.py --oracle-progress` 直接输入 DTW 真实进度（仅训练任务组）。
+  动作误差几乎不变（0.155 → 0.149），即使预测进度卡在任务开头的片段也一样，说明动作既不看
+  进度也不看演示。
+- `evaluate_robotwin_xpu_video.py` 把每个片段预测的 5 帧未来画面与专家画面比较（按视角计算
+  PSNR），并与"复制当前帧"基线对比，同时保存对比图。VAE 重建为 43–47 dB，但预测画面
+  （16 dB）在头部 16/19、腕部 18/19 个片段上都不如复制当前帧（19–22 dB）：画面真实，但运动过程
+  不对（例如专家静止时预测出移动），动作也跟着这段错误的预测走。
+
+`--video-lora-rank R`（`--video-lora-alpha`，默认 `2R`）给冻结的视频专家 block 加同样的适配器，
+保存为 `step_N/video_lora.pt`，配置项为 `video_lora`；评估器、server、续训和尖峰回放都同时支持
+两个专家（见 `models/wan22/lora.py` 中的 `LORA_EXPERTS`）。动作 rank 32 + 视频 rank 16：
+1.45 亿可训练参数，峰值 allocated 20.3 GiB / reserved 20.85 GiB，每步约 30 秒。
+`run_robotwin_xpu_overfit.sh` 默认 `VIDEO_LORA_RANK=16`，并新增第 5 步画面质量检查。
+
+**固定片段跨度（`--fixed-chunk-span`）。** 同时开启两个 LoRA 后训练 loss 大约减半（动作约 0.10，
+视频约 0.21），但预测画面反而变差（14.7/15.3 dB），路径误差只降到 0.142。训练时每个片段的跨度在
+`action_frames * [0.5, 2.0]`（12–48 帧）里均匀随机抽取，而跨度只能从演示窗口中看出来，策略又不看
+演示，所以同一个观测可能对应长短相差 4 倍的片段。该参数把 `sampling_interval_{min,max}_mult`
+都设为 1.0，每个片段固定覆盖 24 帧；开环检查的路径指标从 checkpoint 读取跨度范围，因此只比较
+24 帧。`run_robotwin_xpu_overfit.sh` 默认 `FIXED_SPAN=1`，续训脚本会沿用该设置。不加 LoRA、
+随机跨度、第 200 步的对照：路径误差 0.163，预测画面 16.3/16.4 dB，复制当前帧 19.2/22.2 dB。
+
 诊断脚本 `scripts/diagnose_robotwin_xpu_actions.py` 可保存固定样本/RNG 和逐层数值。
 使用 `--neutral-qpos-encoder` 做中性初始化消融，或 `--replay /path/to/case_1.pt`
 比较精度/SDPA/输入条件消融；每次须指定新的 `--output-dir`。

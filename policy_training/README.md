@@ -359,6 +359,36 @@ yet located. Three safeguards follow:
 - The evaluator clamps normalized action outputs to [-1, 1], the training-target range, and
   warns when an output exceeds 1.5.
 
+**Diagnostics and video-expert LoRA.** Rank-32 action LoRA moved overfit path MAE only from
+0.163 to 0.155 (hold 0.041). Two diagnostics point at the frozen video expert:
+
+- `evaluate_robotwin_xpu_openloop.py --oracle-progress` feeds DTW ground-truth progress (seen
+  group only). Action error barely changed (0.155 -> 0.149), even where predicted progress was
+  stuck at the task start, so actions ignore progress and the demonstration.
+- `evaluate_robotwin_xpu_video.py` scores the 5 predicted future frames per chunk against the
+  expert's frames (PSNR per view) and against copying the current frame, and saves comparison
+  strips. VAE reconstruction is 43-47 dB, but predictions (16 dB) lost to copying (19-22 dB) in
+  16/19 head and 18/19 wrist chunks: the frames look realistic but show the wrong dynamics (for
+  example motion while the expert is still), and actions follow them.
+
+`--video-lora-rank R` (`--video-lora-alpha`, default `2R`) adds the same adapters to the frozen
+video-expert blocks, saved as `step_N/video_lora.pt` with a `video_lora` config entry; the
+evaluator, server, resume and spike replay handle both experts (`LORA_EXPERTS` in
+`models/wan22/lora.py`). Action rank 32 + video rank 16: 145M trainable parameters, peak
+allocated 20.3 GiB / reserved 20.85 GiB, ~30 s per step. `run_robotwin_xpu_overfit.sh` defaults
+to `VIDEO_LORA_RANK=16` and now also runs the video check (step 5).
+
+**Fixed chunk span (`--fixed-chunk-span`).** With both LoRAs the training losses roughly halved
+(action ~0.10, video ~0.21), yet predicted frames got worse (14.7/15.3 dB) and path MAE only
+reached 0.142. Training draws each chunk span uniformly from `action_frames * [0.5, 2.0]`
+(12-48 frames); the span is only visible through the demonstration window, which the policy
+ignores, so the same observation maps to chunks up to 4x longer or shorter. The flag sets
+`sampling_interval_{min,max}_mult` to 1.0 so every chunk covers exactly 24 frames; the open-loop
+path metric reads the span range from the checkpoint and then compares 24-frame chunks only.
+`run_robotwin_xpu_overfit.sh` defaults to `FIXED_SPAN=1`, and the resume script carries the
+setting over. Reference without LoRA at 200 steps (random spans): path MAE 0.163, predicted
+frames 16.3/16.4 dB vs copying 19.2/22.2 dB.
+
 `scripts/diagnose_robotwin_xpu_actions.py` records fixed samples/RNG and per-layer values.
 Use `--neutral-qpos-encoder` for neutral-encoder ablation or `--replay /path/to/case_1.pt`
 for precision/backend/input ablations; always supply a fresh `--output-dir`.

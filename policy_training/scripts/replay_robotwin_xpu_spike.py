@@ -1,9 +1,9 @@
 """Replay a guarded Stage 1 loss spike (spike_case_*.pt) and locate where activations explode.
 
-Rebuilds the model at the spike step (released weights + saved trainable tensors + LoRA),
-then runs the same sample with the same RNG under several variants: as trained, LoRA off,
-and each LoRA target group off. For every variant it records the action loss and per-layer
-output magnitudes of the action expert.
+Rebuilds the model at the spike step (released weights + saved trainable tensors + LoRAs),
+then runs the same sample with the same RNG under several variants: as trained, all LoRAs
+off, each expert's LoRA off, and each LoRA target group off. For every variant it records
+the action loss and per-layer output magnitudes of both experts.
 """
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ import torch
 
 from prepare_robotwin_xpu_data import write_json
 from validate_robotwin_xpu import load_released_weights
-from self_grounded_prediction.models.wan22.lora import ActionLoRA
+from self_grounded_prediction.models.wan22.lora import LORA_EXPERTS, BlockLoRA
 
 logger = logging.getLogger(__name__)
 LORA_GROUPS = ("self_attn", "cross_attn", "task_video_cross_attn", "ffn")
@@ -63,13 +63,17 @@ def main() -> None:
         for name, value in case["trainable"].items():
             parameters[name].copy_(value)
 
-    lora = None
-    if case["lora"] is not None:
-        lora_config = case["lora"]["config"]
-        lora = ActionLoRA(model.action_expert, lora_config["rank"], lora_config["alpha"], lora_config["targets"])
-        lora.load_state_dict(case["lora"]["state_dict"], strict=True)
-        lora.to(args.device).attach()
-    saved_b = None if lora is None else {key: adapter.lora_B.detach().clone() for key, adapter in lora.adapters.items()}
+    loras = {}
+    for lora_name, saved in case["loras"].items():
+        lora_config = saved["config"]
+        lora = BlockLoRA(getattr(model, LORA_EXPERTS[lora_name]), lora_config["rank"],
+                         lora_config["alpha"], lora_config["targets"])
+        lora.load_state_dict(saved["state_dict"], strict=True)
+        loras[lora_name] = lora.to(args.device).attach()
+    saved_b = {
+        (lora_name, key): adapter.lora_B.detach().clone()
+        for lora_name, lora in loras.items() for key, adapter in lora.adapters.items()
+    }
 
     trace = []
 
@@ -81,22 +85,28 @@ def main() -> None:
 
     # Registered after the LoRA hooks, so recorded outputs include the adapter updates.
     handles = [
-        module.register_forward_hook(record(name))
-        for name, module in model.action_expert.named_modules()
+        module.register_forward_hook(record(f"{prefix}.{name}"))
+        for prefix, expert in (("action", model.action_expert), ("video", model.video_expert))
+        for name, module in expert.named_modules()
         if isinstance(module, torch.nn.Linear) or name == "head"
     ]
 
-    variants = [("as_trained", None)]
-    if lora is not None:
-        variants += [("lora_off", set(LORA_GROUPS))] + [(f"{group}_lora_off", {group}) for group in LORA_GROUPS]
+    # Each variant lists the (lora name, group) pairs whose adapters are switched off.
+    every = {(lora_name, group) for lora_name in loras for group in LORA_GROUPS}
+    variants = [("as_trained", set())]
+    if loras:
+        variants.append(("all_lora_off", every))
+        for lora_name in loras:
+            variants.append((f"{lora_name}_off", {(lora_name, group) for group in LORA_GROUPS}))
+            variants += [(f"{lora_name}_{group}_off", {(lora_name, group)}) for group in LORA_GROUPS]
     results = []
     model.train(True)
     for name, disabled in variants:
-        if lora is not None:
-            with torch.no_grad():
+        with torch.no_grad():
+            for lora_name, lora in loras.items():
                 for key, adapter in lora.adapters.items():
-                    adapter.lora_B.copy_(saved_b[key])
-                    if disabled and lora_group(key) in disabled:
+                    adapter.lora_B.copy_(saved_b[(lora_name, key)])
+                    if (lora_name, lora_group(key)) in disabled:
                         adapter.lora_B.zero_()
         torch.set_rng_state(case["torch_rng"])
         torch.xpu.set_rng_state(case["xpu_rng"], args.device)
@@ -114,7 +124,7 @@ def main() -> None:
         write_json(args.output_dir / "replay.json", {
             "case_step": case["step"], "case_action_loss": case["action_loss"], "variants": results,
         })
-        logger.info("%-28s loss_action=%.4g first>1e3=%s", name, results[-1]["loss_action"],
+        logger.info("%-40s loss_action=%.4g first>1e3=%s", name, results[-1]["loss_action"],
                     json.dumps(first_large))
     for handle in handles:
         handle.remove()

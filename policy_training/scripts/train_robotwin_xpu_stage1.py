@@ -25,7 +25,7 @@ import torch
 from prepare_robotwin_xpu_data import DELTA_KEYS, WIDTHS, write_json
 from validate_robotwin_xpu import build_config, load_released_weights
 from self_grounded_prediction.datasets.custom.mydatasets import CustomCollator
-from self_grounded_prediction.models.wan22.lora import ActionLoRA
+from self_grounded_prediction.models.wan22.lora import LORA_EXPERTS, BlockLoRA
 from self_grounded_prediction.trainer import Wan22Trainer
 from self_grounded_prediction.utils.pytorch_utils import resolve_torch_device
 
@@ -48,14 +48,21 @@ def build_training_config(args):
     config.qpos_encoder_init = args.qpos_encoder_init
     config.action_mode = args.action_mode
     config.proprio_lr_scale = args.proprio_lr_scale
-    config.action_lora = None if args.lora_rank == 0 else {
-        "rank": args.lora_rank, "alpha": args.lora_alpha,
-        "targets": list(ActionLoRA.DEFAULT_TARGETS),
-    }
-    if args.action_mode == "qpos_delta":
-        for split in ("train", "val"):
-            if split in config.data:
-                config.data[split].qpos_delta_keys = list(DELTA_KEYS)
+    for name, rank, alpha in (("action_lora", args.lora_rank, args.lora_alpha),
+                              ("video_lora", args.video_lora_rank, args.video_lora_alpha)):
+        config[name] = None if rank == 0 else {
+            "rank": rank, "alpha": alpha, "targets": list(BlockLoRA.DEFAULT_TARGETS),
+        }
+    for split in ("train", "val"):
+        if split not in config.data:
+            continue
+        if args.action_mode == "qpos_delta":
+            config.data[split].qpos_delta_keys = list(DELTA_KEYS)
+        if args.fixed_chunk_span:
+            # Without demo-conditioned timing, random 0.5x-2x spans make the chunk speed
+            # ambiguous from the observation; same-speed RoboTwin demos do not need them.
+            config.data[split].sampling_interval_min_mult = 1.0
+            config.data[split].sampling_interval_max_mult = 1.0
     config.max_action_loss = args.max_action_loss
     config.mixed_precision = "bf16"
     config.seed = args.seed
@@ -89,7 +96,7 @@ def initialize_qpos_encoder(model, mode: str, *, resuming: bool) -> None:
     logger.info("Initialized qpos encoder weights (%s); preserved bias and trainable real-qpos input", mode)
 
 
-def build_optimizer(model, learning_rate: float, proprio_lr_scale: float, lora=None):
+def build_optimizer(model, learning_rate: float, proprio_lr_scale: float, loras=()):
     proprio = [parameter for parameter in model.proprio_encoder.parameters() if parameter.requires_grad]
     proprio_ids = {id(parameter) for parameter in proprio}
     others = [parameter for parameter in model.parameters()
@@ -97,12 +104,12 @@ def build_optimizer(model, learning_rate: float, proprio_lr_scale: float, lora=N
     groups = [{"params": others, "lr": learning_rate}]
     if proprio:
         groups.append({"params": proprio, "lr": learning_rate * proprio_lr_scale})
-    if lora is not None:
+    for lora in loras:
         groups.append({"params": list(lora.parameters()), "lr": learning_rate})
     return torch.optim.AdamW(groups, weight_decay=0.01, betas=(0.9, 0.95), foreach=False)
 
 
-def save_training_checkpoint(model, optimizer, config, step, sampler_state, output, lora=None):
+def save_training_checkpoint(model, optimizer, config, step, sampler_state, output, loras=None):
     output.mkdir()
     OmegaConf.save(config, output / "config.yaml")
     weights = output / "checkpoints" / "weights"
@@ -111,11 +118,11 @@ def save_training_checkpoint(model, optimizer, config, step, sampler_state, outp
     temporary = checkpoint.with_suffix(".pt.tmp")
     model.save_checkpoint(temporary, step=step)
     temporary.replace(checkpoint)
-    if lora is not None:
-        # Kept separate from the model weights; the evaluator attaches it from config.
-        temporary = output / "action_lora.pt.tmp"
+    for name, lora in (loras or {}).items():
+        # Kept separate from the model weights; the evaluator attaches them from config.
+        temporary = output / f"{name}.pt.tmp"
         lora.save(temporary)
-        temporary.replace(output / "action_lora.pt")
+        temporary.replace(output / f"{name}.pt")
     state = {
         "optimizer": optimizer.state_dict(), "step": step, "sampler": sampler_state,
         "torch_rng": torch.get_rng_state(), "xpu_rng": torch.xpu.get_rng_state(model.device),
@@ -131,7 +138,7 @@ def save_training_checkpoint(model, optimizer, config, step, sampler_state, outp
 MAX_SPIKE_DUMPS = 3
 
 
-def dump_spike_case(path, model, lora, config, sample, rng_before, step, action_loss):
+def dump_spike_case(path, model, loras, config, sample, rng_before, step, action_loss):
     """Save what replay_robotwin_xpu_spike.py needs to reproduce a guarded loss spike.
 
     Frozen weights are the released checkpoint, so only trainable tensors are stored.
@@ -142,7 +149,8 @@ def dump_spike_case(path, model, lora, config, sample, rng_before, step, action_
         "sample": sample, "torch_rng": rng_before[0], "xpu_rng": rng_before[1],
         "trainable": {name: parameter.detach().cpu() for name, parameter in model.named_parameters()
                       if parameter.requires_grad},
-        "lora": None if lora is None else {"config": lora.config, "state_dict": lora.state_dict()},
+        "loras": {name: {"config": lora.config, "state_dict": lora.state_dict()}
+                  for name, lora in loras.items()},
     }, path)
     logger.error("Saved loss-spike case for replay: %s", path)
 
@@ -198,26 +206,27 @@ def train(args):
     load_released_weights(model, checkpoint)
     initialize_qpos_encoder(model, args.qpos_encoder_init, resuming=args.resume is not None)
     Wan22Trainer._apply_stage_train_mode(model, 1)
-    lora = None
-    if config.action_lora is not None:
+    loras = {}
+    for name, attribute in LORA_EXPERTS.items():
+        if config[name] is None:
+            continue
+        expected = OmegaConf.to_container(config[name], resolve=True)
+        expert = getattr(model, attribute)
         if args.resume:
-            lora = ActionLoRA.load(model.action_expert, args.resume / "action_lora.pt", device=device)
-            if lora.config != OmegaConf.to_container(config.action_lora, resolve=True):
-                raise ValueError("Resume configuration mismatch: action_lora")
+            lora = BlockLoRA.load(expert, args.resume / f"{name}.pt", device=device)
+            if lora.config != expected:
+                raise ValueError(f"Resume configuration mismatch: {name}")
         else:
-            lora = ActionLoRA(
-                model.action_expert, args.lora_rank, args.lora_alpha, ActionLoRA.DEFAULT_TARGETS,
-            ).to(device)
-        lora.attach()
-        logger.info("Action-expert LoRA: rank %d, alpha %g, %d layers, %d parameters",
-                    args.lora_rank, args.lora_alpha, len(lora.adapters),
-                    sum(parameter.numel() for parameter in lora.parameters()))
+            lora = BlockLoRA(expert, expected["rank"], expected["alpha"], expected["targets"]).to(device)
+        loras[name] = lora.attach()
+        logger.info("%s: rank %d, alpha %g, %d layers, %d parameters", name, expected["rank"],
+                    expected["alpha"], len(lora.adapters), sum(p.numel() for p in lora.parameters()))
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
-    if lora is not None:
+    for lora in loras.values():
         parameters += list(lora.parameters())
     trainable = sum(parameter.numel() for parameter in parameters)
     logger.info("Stage 1 trainable parameters: %d; transformer blocks and visual encoder frozen", trainable)
-    optimizer = build_optimizer(model, args.learning_rate, args.proprio_lr_scale, lora)
+    optimizer = build_optimizer(model, args.learning_rate, args.proprio_lr_scale, loras.values())
     collator = CustomCollator(512)
     order, cursor, start_step = list(range(len(dataset))), 0, 0
     random.shuffle(order)
@@ -228,10 +237,12 @@ def train(args):
         previous_values = OmegaConf.to_container(previous, resolve=True)
         current_values = OmegaConf.to_container(config, resolve=True)
         # Runs saved before these options existed used their current defaults.
-        legacy_defaults = {"action_mode": "absolute", "proprio_lr_scale": 1.0, "action_lora": None}
+        legacy_defaults = {"action_mode": "absolute", "proprio_lr_scale": 1.0,
+                           "action_lora": None, "video_lora": None}
         for field in (
             "data", "model", "gradient_accumulation_steps", "learning_rate", "activation_offload",
             "qpos_encoder_init", "max_action_loss", "action_mode", "proprio_lr_scale", "action_lora",
+            "video_lora",
         ):
             if previous_values.get(field, legacy_defaults.get(field)) != current_values[field]:
                 raise ValueError(f"Resume configuration mismatch: {field}")
@@ -253,9 +264,10 @@ def train(args):
     tracked = model.action_expert.head.weight
     before = tracked.detach().cpu().clone()
     proprio_before = model.proprio_encoder.weight.detach().cpu().clone()
-    lora_before = None if lora is None else [
-        parameter.detach().cpu().clone() for parameter in lora.parameters()
-    ]
+    lora_before = {
+        name: [parameter.detach().cpu().clone() for parameter in lora.parameters()]
+        for name, lora in loras.items()
+    }
     metrics_path = args.output_dir / "metrics.jsonl"
     start = time.monotonic()
     max_observed_action_loss = 0.0
@@ -286,7 +298,7 @@ def train(args):
                 if not np.isfinite(action_loss) or action_loss > args.max_action_loss:
                     if len(skipped) < MAX_SPIKE_DUMPS:
                         dump_spike_case(args.output_dir / f"spike_case_step{step}_{len(skipped)}.pt",
-                                        model, lora, config, sample, rng_before, step, action_loss)
+                                        model, loras, config, sample, rng_before, step, action_loss)
                     if len(skipped) >= args.max_skipped_microbatches:
                         raise FloatingPointError(
                             f"Action loss {action_loss} exceeds safety limit {args.max_action_loss} "
@@ -327,7 +339,7 @@ def train(args):
         if not args.probe and (step % args.save_every == 0 or step == args.max_steps):
             save_training_checkpoint(
                 model, optimizer, config, step, {"order": order, "cursor": cursor},
-                args.output_dir / f"step_{step}", lora,
+                args.output_dir / f"step_{step}", loras,
             )
     updated = not torch.equal(before, tracked.detach().cpu())
     if not updated:
@@ -335,13 +347,13 @@ def train(args):
     proprio_updated = not torch.equal(proprio_before, model.proprio_encoder.weight.detach().cpu())
     if not proprio_updated:
         raise RuntimeError("Qpos encoder weights did not change; real-qpos learning verification failed")
-    lora_updated = None
-    if lora is not None:
-        lora_updated = any(
-            not torch.equal(old, new.detach().cpu()) for old, new in zip(lora_before, lora.parameters())
+    lora_updated = {}
+    for name, lora in loras.items():
+        lora_updated[name] = any(
+            not torch.equal(old, new.detach().cpu()) for old, new in zip(lora_before[name], lora.parameters())
         )
-        if not lora_updated:
-            raise RuntimeError("LoRA weights did not change; adapter training verification failed")
+        if not lora_updated[name]:
+            raise RuntimeError(f"{name} weights did not change; adapter training verification failed")
     report = {
         "status": "passed", "scope": "stage1_optimizer_probe" if args.probe else "stage1_training",
         "steps": args.max_steps - start_step, "trainable_parameters": trainable,
@@ -349,8 +361,8 @@ def train(args):
         "convergence": "not_evaluated",
         "qpos_encoder_init": args.qpos_encoder_init, "qpos_encoder_updated": proprio_updated,
         "action_mode": args.action_mode, "proprio_lr_scale": args.proprio_lr_scale,
-        "action_lora": OmegaConf.to_container(config.action_lora) if lora is not None else None,
-        "action_lora_updated": lora_updated,
+        "loras": {name: lora.config for name, lora in loras.items()},
+        "lora_updated": lora_updated,
         "skipped_microbatches": skipped,
         "max_microbatch_action_loss": max_observed_action_loss,
         "step_loss_range": [min(observed_losses), max(observed_losses)],
@@ -384,18 +396,26 @@ def main():
                         help="Action-expert LoRA rank on the frozen transformer blocks (0 disables)")
     parser.add_argument("--lora-alpha", type=float,
                         help="LoRA alpha (scale = alpha / rank); defaults to 2 * rank")
+    parser.add_argument("--fixed-chunk-span", action="store_true",
+                        help="Train every chunk over exactly action_frames frames (no 0.5x-2x speed augmentation)")
+    parser.add_argument("--video-lora-rank", type=int, default=0,
+                        help="Video-expert LoRA rank on the frozen video blocks (0 disables)")
+    parser.add_argument("--video-lora-alpha", type=float,
+                        help="Video LoRA alpha; defaults to 2 * rank")
     parser.add_argument("--max-skipped-microbatches", type=int, default=0,
                         help="Skip up to N microbatches whose action loss exceeds --max-action-loss "
                              "(0 aborts on the first one); the first spikes are saved for replay")
     parser.add_argument("--max-action-loss", type=float, default=1e4,
                         help="Abort before update if a microbatch's weighted action loss exceeds this safety limit")
     args = parser.parse_args()
-    if args.lora_rank < 0:
-        parser.error("--lora-rank must be >= 0")
+    if args.lora_rank < 0 or args.video_lora_rank < 0:
+        parser.error("LoRA ranks must be >= 0")
     if args.max_skipped_microbatches < 0:
         parser.error("--max-skipped-microbatches must be >= 0")
     if args.lora_alpha is None:
         args.lora_alpha = 2.0 * args.lora_rank
+    if args.video_lora_alpha is None:
+        args.video_lora_alpha = 2.0 * args.video_lora_rank
     train(args)
 
 
