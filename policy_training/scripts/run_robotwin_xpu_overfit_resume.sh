@@ -11,7 +11,9 @@
 #   conda activate HOST_Policy
 #   cd /llm/zhuyong/vla/HOST
 #   bash policy_training/scripts/run_robotwin_xpu_overfit_resume.sh
-# Overridable: RESUME_FROM (a train/step_N directory), EXTRA_STEPS (default 200),
+# Required:    RESUME_FROM (a train/step_N directory), e.g.
+#   RESUME_FROM=/llm/models/HOST/robotwin_overfit_<time>/train/step_200 bash policy_training/scripts/...
+# Overridable: EXTRA_STEPS (default 200),
 #              MAX_SKIPPED (rare action-loss spikes skipped before aborting, default 8).
 set -euo pipefail
 
@@ -25,7 +27,7 @@ if [[ "${CONDA_DEFAULT_ENV:-}" != "HOST_Policy" ]]; then
 fi
 
 SCRIPTS=policy_training/scripts
-RESUME_FROM="${RESUME_FROM:-/llm/models/HOST/robotwin_overfit_20261103_111824/train/step_200}"
+RESUME_FROM="${RESUME_FROM:?Set RESUME_FROM to the train/step_N directory to continue}"
 EXTRA_STEPS="${EXTRA_STEPS:-200}"
 MAX_SKIPPED="${MAX_SKIPPED:-8}"
 if [[ ! -f "${RESUME_FROM}/complete.json" || ! -f "${RESUME_FROM}/training_state.pt" ]]; then
@@ -54,6 +56,7 @@ values = {
     "LORA_ALPHA": (config.get("action_lora") or {}).get("alpha", 0.0),
     "VIDEO_LORA_RANK": (config.get("video_lora") or {}).get("rank", 0),
     "VIDEO_LORA_ALPHA": (config.get("video_lora") or {}).get("alpha", 0.0),
+    "QPOS_DELTA_CLIP": config.data.train.get("qpos_delta_clip", 1.0),
     "FIXED_SPAN_FLAG": "--fixed-chunk-span" if (
         config.data.train.sampling_interval_min_mult == config.data.train.sampling_interval_max_mult == 1.0
     ) else "",
@@ -67,6 +70,15 @@ TARGET_STEP=$((START_STEP + EXTRA_STEPS))
 RUN_DIR="$(dirname "$(dirname "$RESUME_FROM")")"
 TRAIN_DIR="${RUN_DIR}/train_resume_step${TARGET_STEP}"
 LOG_DIR="${RUN_DIR}/logs"
+# Refuse before writing any log: step logs reuse fixed names inside the run's logs/ directory.
+for output in "$TRAIN_DIR" "${RUN_DIR}/openloop_overfit_step${TARGET_STEP}" \
+        "${RUN_DIR}/video_check_step${TARGET_STEP}"; do
+    if [[ -e "$output" ]]; then
+        echo "Already exists: ${output}. This run was already continued to step ${TARGET_STEP};" \
+            "pick another RESUME_FROM or EXTRA_STEPS." >&2
+        exit 1
+    fi
+done
 mkdir -p "$LOG_DIR"
 export XFORMERS_DISABLED=1
 
@@ -92,6 +104,7 @@ step "resume_train_step${TARGET_STEP}" python "${SCRIPTS}/train_robotwin_xpu_sta
     --save-every "$TARGET_STEP" \
     --learning-rate "$LR" \
     --action-mode "$ACTION_MODE" \
+    --qpos-delta-clip "$QPOS_DELTA_CLIP" \
     --qpos-encoder-init "$QPOS_ENCODER_INIT" \
     --proprio-lr-scale "$PROPRIO_LR_SCALE" \
     --max-action-loss "$MAX_ACTION_LOSS" \

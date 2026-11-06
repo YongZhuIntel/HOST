@@ -66,19 +66,30 @@ def dtw_progress(cost):
     return progress
 
 
-def qpos_delta_norm_fields(episodes, max_offset: int, min_range: float = 1e-3) -> dict:
-    """Symmetric per-joint ranges of q[t+k] - q[t] for 1 <= k <= max_offset.
+def qpos_delta_norm_fields(episodes, max_offset: int, scale: str = "rms", min_range: float = 1e-3) -> dict:
+    """Symmetric per-joint scales of q[t+k] - q[t] for 1 <= k <= max_offset.
 
+    scale="max": largest offset, so every offset normalises into [-1, 1]. Typical chunk
+      offsets then sit near 0.05 against unit diffusion noise and are lost in it.
+    scale="rms": root mean square offset, so normalised offsets have unit scale like the
+      noise; large motions exceed 1 and need a wider clip (qpos_delta_clip).
     Symmetric bounds map a zero offset (hold the current pose) to a normalised 0.
     """
+    if scale not in ("max", "rms"):
+        raise ValueError(f"Unknown delta scale: {scale}")
     largest = np.zeros(sum(WIDTHS))
+    squares, count = np.zeros(sum(WIDTHS)), 0
     for qpos in episodes:
         for offset in range(1, min(max_offset, len(qpos) - 1) + 1):
-            largest = np.maximum(largest, np.abs(qpos[offset:] - qpos[:-offset]).max(axis=0))
+            deltas = qpos[offset:] - qpos[:-offset]
+            largest = np.maximum(largest, np.abs(deltas).max(axis=0))
+            squares += np.square(deltas).sum(axis=0)
+            count += len(deltas)
+    measured = largest if scale == "max" else np.sqrt(squares / max(count, 1))
     fields, start = {}, 0
     for key, width in zip(KEYS, WIDTHS):
         if key in DELTA_KEYS:
-            bound = np.maximum(largest[start:start + width], min_range)
+            bound = np.maximum(measured[start:start + width], min_range)
             fields[f"{key}_delta"] = {"min": (-bound).tolist(), "delta": (2 * bound).tolist()}
         start += width
     return fields
@@ -229,9 +240,12 @@ def prepare(args) -> None:
         norm_fields[key] = {"min": low[offset:offset + width].tolist(),
                             "delta": delta[offset:offset + width].tolist()}
         offset += width
-    # Chunks span up to action_frames * sampling_interval_max_mult frames during training.
-    max_offset = int(args.target_fps * float(OmegaConf.load(DATA_TEMPLATE).train.sampling_interval_max_mult))
-    norm_fields.update(qpos_delta_norm_fields(training, max_offset))
+    # "max" covers chunks up to action_frames * sampling_interval_max_mult frames (random spans);
+    # "rms" is meant for fixed 24-frame spans (train with --fixed-chunk-span).
+    max_offset = args.target_fps if args.delta_norm == "rms" else int(
+        args.target_fps * float(OmegaConf.load(DATA_TEMPLATE).train.sampling_interval_max_mult)
+    )
+    norm_fields.update(qpos_delta_norm_fields(training, max_offset, args.delta_norm))
     write_json(root / "mappings" / f"{DATASET}_joint_action_mapping.json", {
         str(root): {"joint_keys": KEYS, "action_keys": KEYS, "norm_min_delta": norm_fields},
     })
@@ -275,6 +289,7 @@ def prepare(args) -> None:
         "val_episodes": len(records) - len(training),
         "frames": sum(len(record["qpos"]) for record in records),
         "source_fps": args.source_fps, "target_fps": args.target_fps,
+        "qpos_delta_norm": {"scale": args.delta_norm, "max_offset": max_offset},
         "references": references, "normalization_source": "training_episodes_only",
         "text_embeddings": "not_yet_computed",
     })
@@ -288,6 +303,8 @@ def main() -> None:
     parser.add_argument("--source-fps", type=int, default=30)
     parser.add_argument("--target-fps", type=int, choices=[24], default=24)
     parser.add_argument("--limit-episodes", type=int, help="Per-task limit for smoke validation (4..50)")
+    parser.add_argument("--delta-norm", choices=["rms", "max"], default="rms",
+                        help="Arm qpos-offset normalisation scale (see qpos_delta_norm_fields)")
     args = parser.parse_args()
     start = time.monotonic()
     prepare(args)

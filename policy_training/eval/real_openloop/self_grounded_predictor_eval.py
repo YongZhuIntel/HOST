@@ -149,6 +149,7 @@ class SelfGroundedPredictorEval:
         self.use_6d_rotation          = bool(dcfg.use_6d_rotation)
         self.use_relative_action      = bool(dcfg.use_relative_action)
         self.qpos_delta_keys          = list(dcfg.get("qpos_delta_keys", None) or [])
+        self.qpos_delta_clip          = float(dcfg.get("qpos_delta_clip", None) or 1.0)
         if self.qpos_delta_keys and self.use_relative_action:
             raise ValueError("qpos_delta_keys and use_relative_action are mutually exclusive")
         # Per-dataset image size: (W, H)
@@ -1138,10 +1139,14 @@ class SelfGroundedPredictorEval:
 
         action_full = result["action"].cpu().numpy()  # [max_action_len, action_dim+2]
         action_normed = action_full[:, :len(self.norm_low)]
-        # Training targets are clipped to [-1, 1]; bound rare exploding outputs the same way.
-        if np.abs(action_normed).max() > 1.5:
+        # Bound rare exploding outputs to the training-target clip range ([-1, 1], or
+        # +-qpos_delta_clip on qpos-offset columns).
+        bound = np.ones(action_normed.shape[1], dtype=np.float32)
+        for start, dim in self._qpos_delta_columns:
+            bound[start:start + dim] = self.qpos_delta_clip
+        if np.any(np.abs(action_normed) > 1.5 * bound):
             logger.warning("Clamping out-of-range normalized actions (absmax %.3g)", np.abs(action_normed).max())
-        action_normed = np.clip(action_normed, -1.0, 1.0)
+        action_normed = np.clip(action_normed, -bound, bound)
 
         # Phase 5: Denormalize (and convert relative→absolute if needed)
         if self.use_relative_action and joints is not None:

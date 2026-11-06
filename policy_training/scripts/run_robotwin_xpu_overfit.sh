@@ -16,6 +16,8 @@
 #              PROPRIO_LR_SCALE, LORA_RANK (action-expert LoRA, 0 disables),
 #              VIDEO_LORA_RANK (video-expert LoRA, 0 disables),
 #              FIXED_SPAN (1 trains every chunk over exactly 24 frames, 0 keeps 0.5x-2x spans),
+#              DELTA_NORM (rms|max qpos-offset normalisation used when preparing new data),
+#              QPOS_DELTA_CLIP (normalised offset clip; ~5 for rms, 1 for max),
 #              MAX_SKIPPED (rare action-loss spikes skipped before aborting),
 #              BASELINE_CHECKPOINT (empty skips the baseline evaluation).
 # The first run (absolute qpos, neutral init, lr 1e-4) is the reference result on the same
@@ -32,8 +34,10 @@ if [[ "${CONDA_DEFAULT_ENV:-}" != "HOST_Policy" ]]; then
 fi
 
 SCRIPTS=policy_training/scripts
-# Prepared after qpos-delta norms were added to the mapping; same episodes as robotwin_overfit4.
-DATA_DIR="${OVERFIT_DATA_DIR:-/llm/datasets/HOST/robotwin_overfit4_delta}"
+# Same episodes as robotwin_overfit4; arm offsets normalised by per-joint RMS (unit scale like
+# the diffusion noise) instead of the max-based robotwin_overfit4_delta.
+DELTA_NORM="${DELTA_NORM:-rms}"
+DATA_DIR="${OVERFIT_DATA_DIR:-/llm/datasets/HOST/robotwin_overfit4_${DELTA_NORM}}"
 RUN_DIR="${OVERFIT_RUN_DIR:-/llm/models/HOST/robotwin_overfit_$(date +%Y%m%d_%H%M%S)}"
 STEPS="${OVERFIT_STEPS:-200}"
 LR="${OVERFIT_LR:-1e-4}"
@@ -43,6 +47,7 @@ PROPRIO_LR_SCALE="${PROPRIO_LR_SCALE:-1}"
 LORA_RANK="${LORA_RANK:-32}"
 VIDEO_LORA_RANK="${VIDEO_LORA_RANK:-16}"
 FIXED_SPAN="${FIXED_SPAN:-1}"
+QPOS_DELTA_CLIP="${QPOS_DELTA_CLIP:-$([[ "$DELTA_NORM" == rms ]] && echo 5 || echo 1)}"
 MAX_SKIPPED="${MAX_SKIPPED:-8}"
 BASELINE_CHECKPOINT="${BASELINE_CHECKPOINT-}"
 LOG_DIR="${RUN_DIR}/logs"
@@ -58,13 +63,14 @@ step() {
 
 echo "data=${DATA_DIR} run=${RUN_DIR} steps=${STEPS} lr=${LR} action=${ACTION_MODE}" \
     "qpos_init=${QPOS_ENCODER_INIT} proprio_lr_scale=${PROPRIO_LR_SCALE} lora_rank=${LORA_RANK}" \
-    "video_lora_rank=${VIDEO_LORA_RANK} fixed_span=${FIXED_SPAN} max_skipped=${MAX_SKIPPED}" \
+    "video_lora_rank=${VIDEO_LORA_RANK} fixed_span=${FIXED_SPAN} delta_norm=${DELTA_NORM}" \
+    "qpos_delta_clip=${QPOS_DELTA_CLIP} max_skipped=${MAX_SKIPPED}" \
     "baseline=${BASELINE_CHECKPOINT:-none}" \
     | tee "${LOG_DIR}/run.log"
 
 if [[ ! -d "$DATA_DIR" ]]; then
     step 1_prepare python "${SCRIPTS}/prepare_robotwin_xpu_data.py" \
-        --output-dir "$DATA_DIR" --limit-episodes 4
+        --output-dir "$DATA_DIR" --limit-episodes 4 --delta-norm "$DELTA_NORM"
 else
     echo "Reusing prepared data: ${DATA_DIR}" | tee -a "${LOG_DIR}/run.log"
 fi
@@ -85,6 +91,7 @@ step 3_train python "${SCRIPTS}/train_robotwin_xpu_stage1.py" \
     --save-every "$STEPS" \
     --learning-rate "$LR" \
     --action-mode "$ACTION_MODE" \
+    --qpos-delta-clip "$QPOS_DELTA_CLIP" \
     --qpos-encoder-init "$QPOS_ENCODER_INIT" \
     --proprio-lr-scale "$PROPRIO_LR_SCALE" \
     --lora-rank "$LORA_RANK" \
@@ -104,8 +111,13 @@ step 5_video_check python "${SCRIPTS}/evaluate_robotwin_xpu_video.py" \
     --data-dir "$DATA_DIR" --split train \
     --output-dir "${RUN_DIR}/video_check"
 
+# One-step action error per forced (action, video) noise level vs holding the pose.
+step 6_noise_levels python "${SCRIPTS}/diagnose_robotwin_xpu_noise_levels.py" \
+    --checkpoint-dir "$STEP_DIR" \
+    --output-dir "${RUN_DIR}/noise_levels"
+
 if [[ -n "$BASELINE_CHECKPOINT" ]]; then
-    step 6_openloop_baseline python "${SCRIPTS}/evaluate_robotwin_xpu_openloop.py" \
+    step 7_openloop_baseline python "${SCRIPTS}/evaluate_robotwin_xpu_openloop.py" \
         --checkpoint-dir "$BASELINE_CHECKPOINT" \
         --data-dir "$DATA_DIR" --split train \
         --output-dir "${RUN_DIR}/openloop_baseline_step500"

@@ -368,6 +368,17 @@ reserved 20.0 GiB，每步（4 个微批次）约 27 秒。`run_robotwin_xpu_ove
 24 帧。`run_robotwin_xpu_overfit.sh` 默认 `FIXED_SPAN=1`，续训脚本会沿用该设置。不加 LoRA、
 随机跨度、第 200 步的对照：路径误差 0.163，预测画面 16.3/16.4 dB，复制当前帧 19.2/22.2 dB。
 
+**按 RMS 归一化的关节增量（`--delta-norm rms`、`--qpos-delta-clip`）。** 用训练时完全相同的张量
+做推理（`scripts/compare_robotwin_xpu_train_infer.py`），评估器构造的输入与之逐位一致，但仍不如
+"原地不动"。噪声强度网格（`scripts/diagnose_robotwin_xpu_noise_levels.py`，强制指定动作/视频噪声
+强度各做一步预测）表明真实的未来画面没有帮助，而且即使动作噪声只有 0.1，一步预测误差（0.090 弧度）
+也超过"原地不动"（0.083）。按最大值归一化（约 ±2.6 弧度）时，典型增量归一化后只有约 0.05，相对单位
+方差的扩散噪声几乎处处被淹没（shift=5 时训练噪声强度中位数约 0.83）。`prepare_robotwin_xpu_data.py
+--delta-norm rms`（现为默认）按每个手臂关节在 1–24 帧内增量的均方根缩放，使目标为单位尺度（8 回合
+数据上 RMS 1.05、平均幅度 0.50，0.7% 被 ±5 截断）。训练时使用 `--qpos-delta-clip 5`（并配合
+`--fixed-chunk-span`，24 帧统计以此为前提）；截断范围保存为 `qpos_delta_clip`，评估器按此截断。
+不同归一化下的动作 loss 不可直接比较，应比较开环检查的弧度误差。
+
 诊断脚本 `scripts/diagnose_robotwin_xpu_actions.py` 可保存固定样本/RNG 和逐层数值。
 使用 `--neutral-qpos-encoder` 做中性初始化消融，或 `--replay /path/to/case_1.pt`
 比较精度/SDPA/输入条件消融；每次须指定新的 `--output-dir`。

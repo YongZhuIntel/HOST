@@ -313,6 +313,11 @@ class CustomDataset(Dataset):
         self.qpos_delta_keys = list(getattr(args, "qpos_delta_keys", None) or [])
         if self.qpos_delta_keys and self.use_relative_action:
             raise ValueError("qpos_delta_keys and use_relative_action are mutually exclusive")
+        # Normalised qpos offsets are clipped to +-qpos_delta_clip (1.0 for max-scaled norms;
+        # RMS-scaled norms put large motions beyond 1).
+        self.qpos_delta_clip = float(getattr(args, "qpos_delta_clip", 1.0) or 1.0)
+        if not np.isfinite(self.qpos_delta_clip) or self.qpos_delta_clip < 1.0:
+            raise ValueError("qpos_delta_clip must be finite and >= 1")
         self.min_episode_seconds = float(
             getattr(args, "min_episode_seconds", MIN_PHYSICAL_SECONDS_THRESHOLD)
         )
@@ -1756,13 +1761,15 @@ class CustomDataset(Dataset):
         if ep_raw['action_keys'] != ep_raw['joint_keys']:
             raise ValueError("qpos_delta_keys requires identical action_keys and joint_keys")
         chunk = action_chunk.astype(np.float32).copy()
+        bound = np.ones(chunk.shape[1], dtype=np.float32)
         for key in self.qpos_delta_keys:
             start, dim = ep_raw['col_map'][key]
             chunk[:, start:start + dim] -= reference[start:start + dim]
+            bound[start:start + dim] = self.qpos_delta_clip
         nm, nd = self._build_norm_vectors(
             ep_raw['action_keys'], ep_raw['nmd'], qpos_delta_keys=self.qpos_delta_keys,
         )
-        return np.clip(2.0 * (chunk - nm) / nd - 1.0, -1.0, 1.0)
+        return np.clip(2.0 * (chunk - nm) / nd - 1.0, -bound, bound)
 
     @staticmethod
     def _assemble_raw_actions(entries, action_keys, use_6d_rotation):

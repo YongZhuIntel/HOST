@@ -109,6 +109,8 @@ HOST 本身就是"看一段演示视频、推理时学会新技能、不更新�
 
 ### 3.1 整体结构
 
+完整的推理调用链和代码位置见 [robotwin_inference_flow.md](robotwin_inference_flow.md)。
+
 沿用 lingbot 的 websocket + msgpack 协议，直接复用
 `lingbot-vla/deploy/websocket_policy_server.py`、`websocket_client_policy.py` 和 `msgpack_numpy.py`。
 

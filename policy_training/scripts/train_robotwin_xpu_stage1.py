@@ -58,6 +58,7 @@ def build_training_config(args):
             continue
         if args.action_mode == "qpos_delta":
             config.data[split].qpos_delta_keys = list(DELTA_KEYS)
+            config.data[split].qpos_delta_clip = args.qpos_delta_clip
         if args.fixed_chunk_span:
             # Without demo-conditioned timing, random 0.5x-2x spans make the chunk speed
             # ambiguous from the observation; same-speed RoboTwin demos do not need them.
@@ -236,6 +237,10 @@ def train(args):
         previous = OmegaConf.load(args.resume / "config.yaml")
         previous_values = OmegaConf.to_container(previous, resolve=True)
         current_values = OmegaConf.to_container(config, resolve=True)
+        for split, values in previous_values["data"].items():
+            # qpos_delta_clip was added later; older qpos-delta runs used 1.0.
+            if "qpos_delta_clip" in current_values["data"].get(split, {}):
+                values.setdefault("qpos_delta_clip", 1.0)
         # Runs saved before these options existed used their current defaults.
         legacy_defaults = {"action_mode": "absolute", "proprio_lr_scale": 1.0,
                            "action_lora": None, "video_lora": None}
@@ -390,6 +395,9 @@ def main():
                         help="Explicit new-run initialization; resume always preserves learned weights")
     parser.add_argument("--action-mode", choices=["absolute", "qpos_delta"], default="absolute",
                         help="qpos_delta trains arm actions as offsets from the current qpos")
+    parser.add_argument("--qpos-delta-clip", type=float, default=1.0,
+                        help="Clip for normalised qpos offsets; use ~5 with RMS-scaled norms "
+                             "(prepare_robotwin_xpu_data.py --delta-norm rms)")
     parser.add_argument("--proprio-lr-scale", type=float, default=1.0,
                         help="Learning-rate multiplier for the qpos (proprio) encoder")
     parser.add_argument("--lora-rank", type=int, default=0,
@@ -410,6 +418,10 @@ def main():
     args = parser.parse_args()
     if args.lora_rank < 0 or args.video_lora_rank < 0:
         parser.error("LoRA ranks must be >= 0")
+    if not np.isfinite(args.qpos_delta_clip) or args.qpos_delta_clip < 1.0:
+        parser.error("--qpos-delta-clip must be finite and >= 1")
+    if args.qpos_delta_clip != 1.0 and args.action_mode != "qpos_delta":
+        parser.error("--qpos-delta-clip only applies to --action-mode qpos_delta")
     if args.max_skipped_microbatches < 0:
         parser.error("--max-skipped-microbatches must be >= 0")
     if args.lora_alpha is None:

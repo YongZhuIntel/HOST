@@ -389,6 +389,20 @@ path metric reads the span range from the checkpoint and then compares 24-frame 
 setting over. Reference without LoRA at 200 steps (random spans): path MAE 0.163, predicted
 frames 16.3/16.4 dB vs copying 19.2/22.2 dB.
 
+**RMS-scaled qpos offsets (`--delta-norm rms`, `--qpos-delta-clip`).** Running inference on the
+exact training tensors (`scripts/compare_robotwin_xpu_train_infer.py`) matched the evaluator's
+inputs bit for bit, yet still lost to holding the pose. A noise-level grid
+(`scripts/diagnose_robotwin_xpu_noise_levels.py`, one forward per forced action/video sigma)
+showed that ground-truth future frames do not help, and that even at action sigma 0.1 the
+one-step error (0.090 rad) exceeded hold (0.083). With max-scaled norms (+-2.6 rad) typical
+offsets normalise to ~0.05 against unit diffusion noise, so the training signal is drowned
+almost everywhere (training sigma has median ~0.83 with shift 5). `prepare_robotwin_xpu_data.py
+--delta-norm rms` (now the default) scales each arm joint by its RMS offset over 1-24 frames,
+giving unit-scale targets (RMS 1.05, |x| mean 0.50, 0.7% clipped at +-5 on the 8-episode set).
+Train with `--qpos-delta-clip 5` (and `--fixed-chunk-span`, which the 24-frame statistics
+assume); the clip is stored as `qpos_delta_clip` and the evaluator clamps offsets to it.
+Action losses are not comparable across normalisations; compare open-loop errors in radians.
+
 `scripts/diagnose_robotwin_xpu_actions.py` records fixed samples/RNG and per-layer values.
 Use `--neutral-qpos-encoder` for neutral-encoder ablation or `--replay /path/to/case_1.pt`
 for precision/backend/input ablations; always supply a fresh `--output-dir`.

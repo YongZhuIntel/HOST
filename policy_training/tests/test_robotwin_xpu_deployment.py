@@ -436,7 +436,7 @@ class RobotwinDeploymentTests(unittest.TestCase):
         qpos[:, 0] = np.arange(10) * 0.1       # left arm joint 0 moves 0.1 rad per frame
         qpos[:, 7] = np.arange(10) * -0.2      # right arm joint 0 moves -0.2 rad per frame
         qpos[:, 6] = np.arange(10) % 2         # gripper is never a delta key
-        fields = qpos_delta_norm_fields([qpos], max_offset=3)
+        fields = qpos_delta_norm_fields([qpos], max_offset=3, scale="max")
         self.assertEqual(set(fields), {"left_arm_delta", "right_arm_delta"})
         np.testing.assert_allclose(fields["left_arm_delta"]["min"][0], -0.3)
         np.testing.assert_allclose(fields["right_arm_delta"]["delta"][0], 1.2)
@@ -445,6 +445,36 @@ class RobotwinDeploymentTests(unittest.TestCase):
         for field in fields.values():
             for low, width in zip(field["min"], field["delta"]):
                 self.assertAlmostEqual(2 * (0 - low) / width - 1, 0.0)
+
+    def test_rms_qpos_delta_norms_give_unit_scale_offsets(self):
+        qpos = np.zeros((10, 14))
+        qpos[:, 0] = np.arange(10) * 0.1
+        fields = qpos_delta_norm_fields([qpos], max_offset=2, scale="rms")
+        offsets = np.concatenate([qpos[1:, 0] - qpos[:-1, 0], qpos[2:, 0] - qpos[:-2, 0]])
+        rms = np.sqrt(np.mean(offsets ** 2))
+        np.testing.assert_allclose(fields["left_arm_delta"]["min"][0], -rms)
+        np.testing.assert_allclose(fields["left_arm_delta"]["delta"][0], 2 * rms)
+        # Normalised offsets (x / rms) have unit root mean square.
+        np.testing.assert_allclose(np.sqrt(np.mean((offsets / rms) ** 2)), 1.0)
+        with self.assertRaisesRegex(ValueError, "Unknown delta scale"):
+            qpos_delta_norm_fields([qpos], max_offset=2, scale="std")
+
+    def test_qpos_delta_clip_widens_only_offset_columns(self):
+        nmd = self._delta_mapping()
+        reference = np.zeros(14, dtype=np.float32)
+        chunk = np.zeros((2, 14), dtype=np.float32)
+        chunk[1, :6] = 3.0                      # 6x the left-arm half range of 0.5
+        chunk[1, 6] = 5.0                       # gripper far outside its absolute range
+        col_map = {"left_arm": (0, 6), "left_gripper": (6, 1), "right_arm": (7, 6), "right_gripper": (13, 1)}
+        ep_raw = {"action_keys": self.keys, "joint_keys": self.keys, "col_map": col_map, "nmd": nmd}
+        for clip, expected in ((1.0, 1.0), (5.0, 5.0), (8.0, 6.0)):
+            dataset = SimpleNamespace(
+                qpos_delta_keys=DELTA_KEYS, qpos_delta_clip=clip,
+                _build_norm_vectors=lambda *a, **k: CustomDataset._build_norm_vectors(None, *a, **k),
+            )
+            normalized = CustomDataset._normalize_qpos_delta_actions(dataset, chunk, reference, ep_raw)
+            np.testing.assert_allclose(normalized[1, :6], expected)
+            self.assertEqual(normalized[1, 6], 1.0)   # grippers keep the [-1, 1] clip
 
     def test_qpos_delta_actions_round_trip_from_dataset_to_evaluator(self):
         nmd = self._delta_mapping()
@@ -457,7 +487,7 @@ class RobotwinDeploymentTests(unittest.TestCase):
         chunk[:, 7:13] -= np.linspace(0, 0.2, 24)[:, None]
         chunk[:, [6, 13]] = np.linspace(0, 1, 24)[:, None]
         dataset = SimpleNamespace(
-            qpos_delta_keys=DELTA_KEYS,
+            qpos_delta_keys=DELTA_KEYS, qpos_delta_clip=1.0,
             _build_norm_vectors=lambda *args, **kwargs: CustomDataset._build_norm_vectors(None, *args, **kwargs),
         )
         col_map = {"left_arm": (0, 6), "left_gripper": (6, 1), "right_arm": (7, 6), "right_gripper": (13, 1)}
