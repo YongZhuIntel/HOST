@@ -19,6 +19,7 @@
 #              DELTA_NORM (rms|max qpos-offset normalisation used when preparing new data),
 #              QPOS_DELTA_CLIP (normalised offset clip; ~5 for rms, 1 for max),
 #              MAX_SKIPPED (rare action-loss spikes skipped before aborting),
+#              VIDEO_PROGRESS_KEYS (legacy|mask; opt-in video progress K/V feedback handling),
 #              BASELINE_CHECKPOINT (empty skips the baseline evaluation).
 # The first run (absolute qpos, neutral init, lr 1e-4) is the reference result on the same
 # 8 episodes: /llm/models/HOST/robotwin_overfit_20261102_154003/openloop_overfit.
@@ -49,6 +50,10 @@ VIDEO_LORA_RANK="${VIDEO_LORA_RANK:-16}"
 FIXED_SPAN="${FIXED_SPAN:-1}"
 QPOS_DELTA_CLIP="${QPOS_DELTA_CLIP:-$([[ "$DELTA_NORM" == rms ]] && echo 5 || echo 1)}"
 MAX_SKIPPED="${MAX_SKIPPED:-8}"
+FEEDBACK_ARGS=()
+if [[ -n "${VIDEO_PROGRESS_KEYS:-}" ]]; then
+    FEEDBACK_ARGS=(--video-progress-keys "$VIDEO_PROGRESS_KEYS")
+fi
 BASELINE_CHECKPOINT="${BASELINE_CHECKPOINT-}"
 LOG_DIR="${RUN_DIR}/logs"
 mkdir -p "$LOG_DIR"
@@ -97,7 +102,8 @@ step 3_train python "${SCRIPTS}/train_robotwin_xpu_stage1.py" \
     --lora-rank "$LORA_RANK" \
     --video-lora-rank "$VIDEO_LORA_RANK" \
     $([[ "$FIXED_SPAN" == 1 ]] && echo --fixed-chunk-span) \
-    --max-skipped-microbatches "$MAX_SKIPPED"
+    --max-skipped-microbatches "$MAX_SKIPPED" \
+    "${FEEDBACK_ARGS[@]}"
 
 printf -v STEP_DIR "%s/train/step_%d" "$RUN_DIR" "$STEPS"
 step 4_openloop_overfit python "${SCRIPTS}/evaluate_robotwin_xpu_openloop.py" \

@@ -15,6 +15,7 @@
 #   RESUME_FROM=/llm/models/HOST/robotwin_overfit_<time>/train/step_200 bash policy_training/scripts/...
 # Overridable: EXTRA_STEPS (default 200),
 #              MAX_SKIPPED (rare action-loss spikes skipped before aborting, default 8).
+#              VIDEO_PROGRESS_KEYS (legacy|mask; unset inherits checkpoint policy).
 set -euo pipefail
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -30,6 +31,10 @@ SCRIPTS=policy_training/scripts
 RESUME_FROM="${RESUME_FROM:?Set RESUME_FROM to the train/step_N directory to continue}"
 EXTRA_STEPS="${EXTRA_STEPS:-200}"
 MAX_SKIPPED="${MAX_SKIPPED:-8}"
+FEEDBACK_ARGS=()
+if [[ -n "${VIDEO_PROGRESS_KEYS:-}" ]]; then
+    FEEDBACK_ARGS=(--video-progress-keys "$VIDEO_PROGRESS_KEYS")
+fi
 if [[ ! -f "${RESUME_FROM}/complete.json" || ! -f "${RESUME_FROM}/training_state.pt" ]]; then
     echo "Not a complete resumable checkpoint: ${RESUME_FROM}" >&2
     exit 1
@@ -112,6 +117,7 @@ step "resume_train_step${TARGET_STEP}" python "${SCRIPTS}/train_robotwin_xpu_sta
     --video-lora-rank "$VIDEO_LORA_RANK" --video-lora-alpha "$VIDEO_LORA_ALPHA" \
     ${FIXED_SPAN_FLAG:+"$FIXED_SPAN_FLAG"} \
     --max-skipped-microbatches "$MAX_SKIPPED" \
+    "${FEEDBACK_ARGS[@]}" \
     "$OFFLOAD"
 
 step "openloop_overfit_step${TARGET_STEP}" python "${SCRIPTS}/evaluate_robotwin_xpu_openloop.py" \

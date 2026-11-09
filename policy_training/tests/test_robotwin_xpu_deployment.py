@@ -22,15 +22,17 @@ from prepare_robotwin_xpu_data import dtw_progress, resample_indices
 from self_grounded_prediction.models.wan22.self_grounded_predictor import SelfGroundedPredictor
 from self_grounded_predictor_eval import SelfGroundedPredictorEval
 from self_grounded_prediction.trainer import Wan22Trainer
-from train_robotwin_xpu_stage1 import build_optimizer, dump_spike_case, initialize_qpos_encoder
-from replay_robotwin_xpu_spike import LORA_GROUPS, lora_group
+from train_robotwin_xpu_stage1 import build_optimizer, dump_spike_case, initialize_qpos_encoder, resolve_feedback_policy
+from replay_robotwin_xpu_spike import LORA_GROUPS, lora_group, replay_attention_fp32
 from evaluate_robotwin_xpu_video import score_chunk
 from prepare_robotwin_xpu_data import DELTA_KEYS, qpos_delta_norm_fields
 from action_utils import add_qpos_reference, denormalize_action, load_action_norm_bounds, qpos_delta_columns
 from self_grounded_prediction.datasets.custom.joint_action_mapping_norms import build_norm_vectors
 from self_grounded_prediction.datasets.custom.mydatasets import CustomDataset
 from self_grounded_prediction.models.wan22.lora import LORA_EXPERTS, BlockLoRA, DEFAULT_TARGETS
-from self_grounded_prediction.models.wan22.wan_video_dit import DiTBlock
+from self_grounded_prediction.models.wan22.wan_video_dit import CrossAttention, DiTBlock
+from self_grounded_prediction.models.wan22.mot import MoT
+from self_grounded_prediction.runtime import create_self_grounded_predictor
 from evaluate_robotwin_xpu_openloop import chunk_metrics, joints_dict, summarize
 
 
@@ -627,6 +629,147 @@ class RobotwinDeploymentTests(unittest.TestCase):
         lora = BlockLoRA(self._tiny_action_expert(), rank=4, alpha=8)
         groups = {lora_group(key) for key in lora.adapters}
         self.assertEqual(groups, set(LORA_GROUPS))
+
+    def test_attention_fp32_replay_preserves_snapshot_and_masks_progress_key(self):
+        module = CrossAttention(8, 4, 2, gate_mode="headwise")
+        with torch.no_grad():
+            for linear in (module.q, module.k, module.v, module.o, module.gate_proj):
+                linear.weight.zero_()
+                linear.bias.zero_()
+            module.v.weight.copy_(torch.eye(8))
+            module.o.weight.copy_(torch.eye(8))
+            module.gate_proj.bias.fill_(5)
+        query = torch.zeros(1, 2, 8)
+        context = torch.zeros(1, 3, 8)
+        context[:, 0] = 32
+        mask = torch.ones(1, 1, 2, 3, dtype=torch.bool)
+        with torch.no_grad():
+            output, _ = module(query, context, ctx_mask=mask)
+        path = self.root / "attention.pt"
+        torch.save({
+            "state_dict": module.state_dict(), "inputs": [query, context],
+            "kwargs": {"ctx_mask": mask, "q_freqs": None, "k_freqs": None},
+            "output": output, "hidden_dim": 8, "attn_head_dim": 4, "num_heads": 2,
+            "gate_mode": "headwise", "eps": module.norm_q.eps,
+        }, path)
+        report = replay_attention_fp32(path)
+        self.assertGreater(report["cpu_fp32_absmax"], 10)
+        self.assertEqual(report["cpu_fp32_progress_key_off_absmax"], 0)
+        self.assertLess(report["max_absolute_difference"], 1e-5)
+        self.assertAlmostEqual(report["offending_query_progress_attention_by_head"][0], 1 / 3)
+        saved = torch.load(path, weights_only=True)
+        self.assertTrue(saved["kwargs"]["ctx_mask"].all())
+        self.assertTrue(torch.equal(saved["inputs"][1], context))
+
+    def test_feedback_policy_legacy_inheritance_and_explicit_migration(self):
+        from omegaconf import OmegaConf
+        config = OmegaConf.create({"model": {}})
+        old = OmegaConf.create({"model": {}})
+        self.assertIsNone(resolve_feedback_policy(config, old, None))
+        self.assertEqual(config.model.video_progress_keys, "legacy")
+        self.assertEqual(resolve_feedback_policy(config, old, "mask"), {"from": "legacy", "to": "mask"})
+        checkpoint = OmegaConf.create(OmegaConf.to_container(config))
+        config.model.video_progress_keys = "legacy"
+        self.assertIsNone(resolve_feedback_policy(config, checkpoint, None))
+        self.assertEqual(config.model.video_progress_keys, "mask")
+        with self.assertRaisesRegex(ValueError, "Unknown"):
+            resolve_feedback_policy(config, checkpoint, "invalid")
+
+    def test_runtime_forwards_feedback_policy_from_checkpoint_config(self):
+        target = "self_grounded_prediction.models.wan22.self_grounded_predictor_joint.SelfGroundedPredictorJoint"
+        with patch(f"{target}.from_wan22_pretrained") as factory:
+            create_self_grounded_predictor(
+                model_id="wan", tokenizer_model_id="wan", video_dit_config={"text_dim": 16},
+                action_dit_config={}, video_progress_keys="mask",
+                action_scheduler={"train_shift": 5, "infer_shift": 5, "num_train_timesteps": 1000},
+            )
+        self.assertEqual(factory.call_args.kwargs["video_progress_keys"], "mask")
+
+    def test_feedback_mask_train_eval_checkpoint_and_action_path(self):
+        experts = {}
+        for name in ("video", "action"):
+            expert = torch.nn.Module()
+            expert.num_heads, expert.attn_head_dim = 2, 8
+            expert.blocks = torch.nn.ModuleList([
+                DiTBlock(hidden_dim=16, attn_head_dim=8, num_heads=2, ffn_dim=32,
+                         use_task_video_cross_attn=True, task_video_ctx_dim=16)
+            ])
+            experts[name] = expert
+        mot = MoT(experts, mot_checkpoint_mixed_attn=False, video_progress_keys="mask")
+        state_keys = set(mot.state_dict())
+        x = torch.randn(1, 4, 16)
+        zeros = torch.zeros_like(x)
+        for training in (True, False):
+            for mask_dim in (None, 3, 4):
+                with self.subTest(training=training, mask_dim=mask_dim):
+                    mot.train(training)
+                    mask = None if mask_dim is None else torch.ones(
+                        (1, 4, 3) if mask_dim == 3 else (1, 1, 4, 3), dtype=torch.bool,
+                    )
+                    if mask is not None:
+                        mask[..., -1] = False
+                        original = mask.clone()
+                    seen = []
+                    block = experts["video"].blocks[0]
+                    def capture(_module, _inputs, kwargs):
+                        seen.append(kwargs["ctx_mask"].clone())
+                    handle = block.task_video_cross_attn.register_forward_pre_hook(capture, with_kwargs=True)
+                    try:
+                        value = x.clone().requires_grad_()
+                        out = mot._apply_post_with_optional_checkpoint(
+                            block=block, residual_x=value, mixed_slice=zeros, gate_msa=zeros,
+                            shift_mlp=zeros, scale_mlp=zeros, gate_mlp=zeros,
+                            use_gradient_checkpointing=True,
+                            context_payload={"prepend_cross_attn_slice": (0, 3), "task_video_mask": mask},
+                        )
+                        out.square().mean().backward()
+                    finally:
+                        handle.remove()
+                    self.assertTrue(torch.isfinite(value.grad).all())
+                    for captured in seen:
+                        self.assertFalse(captured[..., 0].any())
+                        self.assertTrue(captured[..., 1].all())
+                        if mask is not None:
+                            self.assertFalse(captured[..., -1].any())
+                    if mask is not None:
+                        self.assertTrue(torch.equal(mask, original))
+        action_masks = []
+        block = experts["action"].blocks[0]
+        mask = torch.ones(1, 4, 3, dtype=torch.bool)
+        handle = block.task_video_cross_attn.register_forward_pre_hook(
+            lambda _module, _inputs, kwargs: action_masks.append(kwargs["ctx_mask"].clone()),
+            with_kwargs=True,
+        )
+        try:
+            mot._apply_expert_post_block(
+                block, x, zeros, zeros, zeros, zeros, zeros,
+                {"task_video_context": x[:, :3], "task_video_mask": mask},
+            )
+        finally:
+            handle.remove()
+        self.assertTrue(action_masks[0][..., 0].all())
+        self.assertEqual(state_keys, set(mot.state_dict()))
+        mot.video_progress_keys = "legacy"
+        legacy_masks = []
+        block = experts["video"].blocks[0]
+        handle = block.task_video_cross_attn.register_forward_pre_hook(
+            lambda _module, _inputs, kwargs: legacy_masks.append(kwargs["ctx_mask"].clone()),
+            with_kwargs=True,
+        )
+        try:
+            mot._apply_expert_post_block(
+                block, x, zeros, zeros, zeros, zeros, zeros,
+                {"prepend_cross_attn_slice": (0, 3), "task_video_mask": mask},
+            )
+        finally:
+            handle.remove()
+        self.assertTrue(legacy_masks[0][..., 0].all())
+
+    def test_feedback_policy_rejects_invalid_or_inapplicable_configuration(self):
+        with self.assertRaisesRegex(ValueError, "Unknown"):
+            MoT({"video": torch.nn.Module(), "action": torch.nn.Module()}, video_progress_keys="invalid")
+        with self.assertRaisesRegex(ValueError, "requires prepend_cross_attn"):
+            SelfGroundedPredictor.from_wan22_pretrained(video_progress_keys="mask")
 
     def test_spike_case_keeps_only_trainable_tensors_and_lora(self):
         from omegaconf import OmegaConf

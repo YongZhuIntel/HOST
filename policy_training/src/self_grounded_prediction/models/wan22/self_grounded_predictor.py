@@ -261,7 +261,12 @@ class SelfGroundedPredictor(torch.nn.Module):
         noise_clean_progress_scale: float = 0.1,
         action_self_attn_to_task_video: bool = False,
         visual_encoder_config: Optional[dict] = None,
+        video_progress_keys: str = "legacy",
     ):
+        if video_progress_keys not in ("legacy", "mask"):
+            raise ValueError(f"Unknown video_progress_keys policy: {video_progress_keys}")
+        if video_progress_keys == "mask" and task_video_conditioning_mode != "prepend_cross_attn":
+            raise ValueError("video_progress_keys='mask' requires prepend_cross_attn conditioning")
         if video_dit_config is None:
             raise ValueError("`video_dit_config` is required for SelfGroundedPredictor.from_wan22_pretrained().")
         if "text_dim" not in video_dit_config:
@@ -297,6 +302,7 @@ class SelfGroundedPredictor(torch.nn.Module):
         mot = MoT(
             mixtures={"video": video_expert, "action": action_expert},
             mot_checkpoint_mixed_attn=mot_checkpoint_mixed_attn,
+            video_progress_keys=video_progress_keys,
         )
 
         model = cls(
@@ -1422,6 +1428,10 @@ class SelfGroundedPredictor(torch.nn.Module):
             "loss_video": self.loss_lambda_video * float(loss_video.detach().item()),
             "loss_action": self.loss_lambda_action * float(loss_action.detach().item()),
             "loss_progress": self.loss_lambda_progress * float(loss_progress.detach().item()),
+            "sigma_action": float(
+                (timestep_action.float() / self.train_action_scheduler.num_train_timesteps)
+                .mean().detach().item()
+            ),
             # has_task_video sentinel: 1.0 = all have TV, nan = all dropped, 0.5 = mixed (skip classification)
             "has_task_video": (
                 float("nan") if (task_video_dropped is not None and all(task_video_dropped))

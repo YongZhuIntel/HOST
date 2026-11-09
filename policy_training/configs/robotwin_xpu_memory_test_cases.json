@@ -1,0 +1,69 @@
+{
+  "description": "Eight fixed RoboTwin memory-test samples; demo windows use a centered fixed anchor and DTW alignment.",
+  "cases": [
+    {
+      "class": "static",
+      "task": "press_stapler",
+      "episode": 0,
+      "frame": 72,
+      "demo_episode": 1,
+      "demo_window_anchor": 3
+    },
+    {
+      "class": "near_static",
+      "task": "lift_pot",
+      "episode": 0,
+      "frame": 0,
+      "demo_episode": 1,
+      "demo_window_anchor": 3
+    },
+    {
+      "class": "static",
+      "task": "adjust_bottle",
+      "episode": 0,
+      "frame": 96,
+      "demo_episode": 1,
+      "demo_window_anchor": 3
+    },
+    {
+      "class": "static",
+      "task": "stack_blocks_two",
+      "episode": 0,
+      "frame": 24,
+      "demo_episode": 1,
+      "demo_window_anchor": 3
+    },
+    {
+      "class": "moving",
+      "task": "press_stapler",
+      "episode": 0,
+      "frame": 0,
+      "demo_episode": 1,
+      "demo_window_anchor": 3
+    },
+    {
+      "class": "moving",
+      "task": "lift_pot",
+      "episode": 0,
+      "frame": 24,
+      "demo_episode": 1,
+      "demo_window_anchor": 3
+    },
+    {
+      "class": "moving",
+      "task": "adjust_bottle",
+      "episode": 0,
+      "frame": 0,
+      "demo_episode": 1,
+      "demo_window_anchor": 3
+    },
+    {
+      "class": "moving",
+      "task": "stack_blocks_two",
+      "episode": 0,
+      "frame": 0,
+      "demo_episode": 1,
+      "demo_window_anchor": 3
+    }
+  ]
+}

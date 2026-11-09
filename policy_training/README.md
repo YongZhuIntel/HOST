@@ -343,9 +343,9 @@ defaults to `LORA_RANK=32`; the resume script reads the LoRA settings from the c
 
 **Rare action-loss spikes.** The first rank-32 overfit run trained normally (loss ~1) until one
 microbatch at step 41 reached an action loss of 1.6e7. Rerunning with the same seed matched the
-first 40 steps to about three decimals yet never spiked in 60 steps (max 4.9), so the explosion
-is triggered by run-to-run XPU numerical noise rather than by drifting weights. The cause is not
-yet located. Three safeguards follow:
+first 40 steps to about three decimals yet never spiked in 60 steps (max 4.9). This only shows
+that run-to-run numerical differences affect reproduction; it does not rule out amplification
+in the model or weight-state problems. See the fixed-state diagnosis below. Three safeguards follow:
 
 - `--max-skipped-microbatches N` (default 0 keeps the old abort) drops up to N microbatches
   over `--max-action-loss` without a backward pass and aborts on the next one. Skips are listed
@@ -358,6 +358,158 @@ yet located. Three safeguards follow:
   reproduced its action loss (4.903 vs 4.900).
 - The evaluator clamps normalized action outputs to [-1, 1], the training-target range, and
   warns when an output exceeds 1.5.
+
+**RMS-resume amplification diagnosis (2026-11-06).** The resumed checkpoint from
+`robotwin_overfit_20261106_094251` has neither action nor video LoRA; new shell defaults do
+not enable adapters when resuming that checkpoint. Replaying saved weights, samples and
+Torch CPU/XPU RNG from steps 341 and 343 gives these action losses:
+
+| Ablation | Step 341 | Step 343 |
+|---|---:|---:|
+| As trained | 1.872e8 | 1.131e7 |
+| Mask video layer 0 dynamic cross-attention's progress key only | 1.020 | 2.206 |
+| Mask video layer 7's progress key only | 6.141e7 | 2.637e7 |
+| Non-affine LayerNorm on each video dynamic K/V context | 1.059 | 2.570 |
+
+The trigger is video layer 0 progress self-feedback: in a CPU FP32 replay, head 15
+(zero-based) of the progress query assigns about 99.6% attention to its own key.
+Subsequent unnormalized `[progress|task_video]` V/O projections and residual feedback
+amplify demonstration tokens too, which then feed the action expert's dynamic context.
+Layer 7 is a marked amplification point; K first exceeding 1000 in layer 11/12 is a
+consequence, not the origin. CPU FP32 peak outputs at layers 0/7/10 differ from XPU bf16
+by less than 2% on identical inputs and weights: this path is not solely an XPU kernel
+error. The full FP32 model has not been tested. Zeroing/replacing proprio, disabling
+autocast or using math SDPA did not eliminate spikes.
+
+These are **diagnostic ablations**; demonstrations and the action
+progress path are retained. They do not establish policy quality or training stability.
+A fix needs explicit configuration, training/inference consistency, gradient checks,
+short training and resume validation, not higher loss thresholds or skip budgets.
+Current skips do not replenish effective microbatches and retain the original accumulation
+divisor; normal maximum-loss metrics exclude skipped spikes and are not stability evidence.
+Container reports: `/llm/models/HOST/validation/rms_feedback_layers_{341,343}/`.
+The replay script saves complete traces and CPU FP32 layer comparisons when no video LoRA
+is present. Reproduce inside **Docker `test-image_zy_b8.1_conda`, conda `HOST_Policy`**
+(about two minutes; output directory must not exist):
+
+```bash
+cd /llm/zhuyong/vla/HOST
+ulimit -n 65536
+OMP_NUM_THREADS=4 /root/miniforge3/envs/HOST_Policy/bin/python \
+  policy_training/scripts/replay_robotwin_xpu_spike.py \
+  --case /llm/models/HOST/robotwin_overfit_20261106_094251/train_resume_step400/spike_case_step341_0.pt \
+  --diagnose-amplification \
+  --output-dir /llm/models/HOST/validation/rms_feedback_manual_341
+```
+
+**Opt-in progress K/V feedback handling.** The selected fix is
+`--video-progress-keys mask`: exclude the progress key from each video's
+`prepend_cross_attn` block, retaining progress queries, demonstration keys, the action
+progress key and isolated progress denoising. The shared MoT post-block path covers
+training, gradient-checkpoint recomputation and inference. No parameters or weight-format
+changes are introduced.
+
+- New runs default to `legacy`; checkpoints without the field also retain legacy behavior.
+- The policy is saved as `config.model.video_progress_keys` and inherited by evaluator/server.
+- Resume inherits the saved policy unless explicitly overridden; transitions emit a warning
+  and are recorded as `feedback_policy_transition`. All other resume settings still must
+  match; qpos weights, optimizer, sampler and RNG are not reset.
+- Overfit/resume shells accept `VIDEO_PROGRESS_KEYS=mask`; defaults remain unchanged.
+  Validation uses zero skipped microbatches rather than masking failures with skips.
+
+The bounded validation script runs production forward/backward on specified spike cases,
+three resumed optimizer updates, checkpoint save/reload and one more update without a
+policy override, then evaluator strict loading and a two-step diffusion inference smoke test.
+It does not evaluate success rate or long-run stability. Allow roughly 5–10 minutes and
+35 GB for two new checkpoints; the output directory must not exist. Run inside
+**Docker `test-image_zy_b8.1_conda`, conda `HOST_Policy`**:
+
+```bash
+cd /llm/zhuyong/vla/HOST
+ulimit -n 65536
+OMP_NUM_THREADS=4 /root/miniforge3/envs/HOST_Policy/bin/python \
+  policy_training/scripts/validate_robotwin_xpu_feedback.py \
+  --resume /llm/models/HOST/robotwin_overfit_20261106_094251/train/step_200 \
+  --spike-case /llm/models/HOST/robotwin_overfit_20261106_094251/train_resume_step400/spike_case_step341_0.pt \
+  --spike-case /llm/models/HOST/robotwin_overfit_20261106_094251/train_resume_step400/spike_case_step343_1.pt \
+  --output-dir /llm/models/HOST/validation/rms_feedback_manual_short_resume
+```
+
+Outputs include phase logs, `train/step_203/`, `resume/step_204/`,
+`inference_report.json` and final `validation_report.json`. Source checkpoints and failed
+resume outputs are untouched.
+
+Verified on 2026-11-06: spike cases 341/343 have action losses `0.950/2.421` with all
+trainable gradients finite. Steps 201–203 (12 microbatches) have maximum action loss
+`5.633` and total loss `1.608–2.754`; auto-inherited resume step 204 (4 microbatches)
+has maximum action loss `1.693`, total loss `1.469`. No microbatches were skipped;
+action head and qpos encoder update, with peak allocated `18.621 GiB`.
+All 26 optimizer-state counters are preserved and incremented once; sampler cursor
+advances to 8. Evaluator strict loading and real inference produce finite `[24,22]`
+actions and finite progress. All 60 video cross-attention calls mask the progress key,
+while all 60 action calls retain it. Container report:
+`/llm/models/HOST/validation/rms_feedback_short_resume_20261106/validation_report.json`.
+Its `resume/step_204/` is the new resumable checkpoint. No long training was started.
+
+**Monitored long validation (manual launch).** `run_robotwin_xpu_feedback_long.sh`
+defaults to resuming that step_204 through step_404 (200 updates), retaining lr=1e-4,
+four-way accumulation, RMS/clip=5, fixed spans and no LoRA. Video progress keys are
+masked and no microbatches may be skipped. Checkpoints are saved every 50 steps and
+at the final step; allow about 1.2–1.7 hours and 85 GB for new checkpoints.
+This remains an eight-episode overfit stability check, not full-data training or
+success-rate validation. Run inside Docker `test-image_zy_b8.1_conda`, conda `HOST_Policy`:
+
+```bash
+cd /llm/zhuyong/vla/HOST
+RUN_DIR=/llm/models/HOST/robotwin_feedback_long_$(date +%Y%m%d_%H%M%S) \
+  bash policy_training/scripts/run_robotwin_xpu_feedback_long.sh
+```
+
+Overrides: `RESUME_FROM`, `MAX_STEPS` (overall target), `SAVE_EVERY`, `RUN_DIR`.
+Other checkpoint settings must match the script; `random` initialization does not
+reset resumed weights. Failures abort: investigate before resuming from the last
+checkpoint with `complete.json`. Logs are written to `<RUN_DIR>/train.log`.
+
+The 2026-11-06 run `robotwin_feedback_long_20261106_143530` completed steps 205–404:
+200 updates / 800 microbatches in about 70 minutes, no skips, maximum action loss `20.433`.
+Mean total loss decreased from `2.154` in the first 50 steps to `1.389` in the last 50.
+Checkpoints 250/300/350/400/404 have completion markers and retain masked video progress
+keys. This demonstrates numerical execution for this run, not policy quality.
+
+**Paired quality evaluation.** `run_robotwin_xpu_feedback_eval.sh` compares step_204
+and step_404 using seed=0 and up to six time-ordered chunks per episode for both
+open-loop actions and future video. Both inherit masked feedback, avoiding a policy
+configuration confound. Evaluations cover trained tasks, held-out click_bell and
+wrong-demonstration action controls. Compare fixed-span-24 path MAE against holding
+qpos and `pred_span24` PSNR against copying the current frame; best-span scores are
+not the fixed-span acceptance metric. Outputs include `comparison.json`, per-evaluation
+`summary.json` / `cases.json` and image strips. The script checks paired samples and
+finite metrics. This is not a closed-loop success-rate test. Reproduce in the same
+Docker/conda environment (about 20–30 minutes; output directory must not exist):
+
+```bash
+cd /llm/zhuyong/vla/HOST
+OUTPUT=/llm/models/HOST/validation/feedback_quality_$(date +%Y%m%d_%H%M%S) \
+  bash policy_training/scripts/run_robotwin_xpu_feedback_eval.sh
+```
+
+Paired report: container
+`/llm/models/HOST/validation/feedback_quality_20261106_2351/comparison.json`.
+From step_204 to step_404, trained-task path MAE across 19 chunks improves
+`0.14044 -> 0.10587 rad` (24.6%; holding qpos: `0.10691`), but 16/19 chunks still
+lose to holding. Only lift_pot beats holding when averaged per task.
+Held-out click_bell improves `0.28039 -> 0.21330 rad` (23.9%) across six chunks,
+but loses to holding (`0.07449`) on all six. Trained-task gripper MAE worsens
+`0.13192 -> 0.13990`.
+Trained-task head/wrist fixed-span video PSNR barely changes
+`16.36/16.05 -> 16.44/16.17 dB`, below copying (`19.24/22.24 dB`).
+Correct/wrong demonstration action MAE on the paired held-out episode is
+`0.11561/0.12064 rad`, insufficient evidence of appropriate demonstration use.
+Numerical execution passes; policy quality and closed-loop success do not.
+Keep step_404 as a stable baseline. Next investigate trainable capacity with controlled
+action/video LoRA comparisons and short validation on the same data, feedback policy
+and seeds. Frozen-video capacity as a bottleneck remains a hypothesis, not a causal
+conclusion from these scores or grounds for immediately scaling training.
 
 **Diagnostics and video-expert LoRA.** Rank-32 action LoRA moved overfit path MAE only from
 0.163 to 0.155 (hold 0.041). Two diagnostics point at the frozen video expert:

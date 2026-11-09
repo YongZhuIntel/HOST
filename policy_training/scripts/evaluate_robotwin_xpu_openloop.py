@@ -186,6 +186,65 @@ def rollout(evaluator, group, name, observed, demo, instruction, max_chunks, see
                     case["mae_model"], case["mae_hold"], case["path_mae_model"], case["path_mae_hold"])
 
 
+def evaluate_fixed_cases(evaluator, cases_path: Path, data_dir: Path, split: str, seed: int) -> list[dict]:
+    case_data = json.loads(cases_path.read_text())
+    fixed_cases = case_data.get("cases") if isinstance(case_data, dict) else None
+    if not isinstance(fixed_cases, list) or not fixed_cases:
+        raise ValueError(f"Fixed-case file must contain a non-empty 'cases' list: {cases_path}")
+    cases = []
+    horizon = evaluator.max_action_len
+    train_cfg = evaluator.config.data.train
+    spans = range(max(1, int(horizon * train_cfg.sampling_interval_min_mult)),
+                  int(horizon * train_cfg.sampling_interval_max_mult) + 1)
+
+    for fixed_case in fixed_cases:
+        task = fixed_case["task"]
+        if task not in TRAIN_TASKS:
+            raise ValueError(f"Unknown fixed-case task: {task}")
+        episode = int(fixed_case["episode"])
+        frame = int(fixed_case["frame"])
+        demo_episode = int(fixed_case["demo_episode"])
+        observed_dir = data_dir / split / task / f"episode{episode}"
+        demo_dir = data_dir / split / task / f"episode{demo_episode}"
+        observed = load_prepared_episode(observed_dir)
+        demo = load_prepared_episode(demo_dir)
+        qpos, frames, progress = observed
+        if frame < 0 or frame + 1 >= len(qpos):
+            raise ValueError(f"Fixed frame {frame} is outside {observed_dir} ({len(qpos)} frames)")
+        if progress is None or demo[2] is None:
+            raise ValueError(f"Fixed case requires DTW progress for {observed_dir} and {demo_dir}")
+        instruction = (observed_dir / "instruction.txt").read_text().strip()
+        evaluator.set_task_video_frames(demo[1], aligned_progress=demo[2])
+        end_frame = min(frame + horizon, len(qpos) - 1)
+        result = evaluator.infer_real(
+            observations={view: frames[view][frame] for view in VIEWS},
+            joints=joints_dict(qpos[frame]),
+            instruction=instruction,
+            seed=seed,
+            oracle_progress=(progress[frame], progress[end_frame]),
+        )
+        action = np.asarray(result["action_raw"], dtype=np.float32)
+        if not np.isfinite(action).all():
+            raise FloatingPointError(f"Non-finite action prediction for {task}/episode{episode} frame {frame}")
+        row = {
+            "group": "fixed",
+            "case": f"{task}/episode{episode}",
+            "observed": f"{task}/episode{episode}",
+            "demo": f"{task}/episode{demo_episode}",
+            "t": frame,
+            "episode_frames": len(qpos),
+            "true_progress": float(progress[frame]),
+            "pred_progress": [result["predicted_start_progress"], result["predicted_progress"]],
+            **chunk_metrics(action, qpos, frame, spans),
+        }
+        cases.append(row)
+        logger.info(
+            "%s t=%d model=%.3f hold=%.3f gripper=%.3f",
+            row["case"], frame, row["mae_model"], row["mae_hold"], row["gripper_mae_model"],
+        )
+    return cases
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint-dir", type=Path, required=True)
@@ -205,6 +264,8 @@ def main() -> None:
     parser.add_argument("--checkpoint-step", type=int)
     parser.add_argument("--max-chunks", type=int, default=6, help="Chunks scored per episode")
     parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--fixed-cases", type=Path,
+                        help="Evaluate only the task/episode/frame cases in this JSON file")
     parser.add_argument("--oracle-progress", action="store_true",
                         help="Diagnostic: feed DTW ground-truth progress instead of predicting it "
                              "(seen group only; held-out raw episodes have no DTW labels)")
@@ -226,39 +287,43 @@ def main() -> None:
         checkpoint_dir=str(args.checkpoint_dir), dataset_name=DATASET, views=VIEWS,
         checkpoint_step=args.checkpoint_step, device=args.device, text_device=args.text_device,
     )
-    cases = []
-    for task in TRAIN_TASKS:
-        episodes = sorted(
-            (args.data_dir / args.split / task).glob("episode*"),
-            key=lambda path: int(path.name.removeprefix("episode")),
-        )
-        if len(episodes) < 2:
-            raise ValueError(f"Need two {args.split} episodes for {task}")
-        instruction = (episodes[0] / "instruction.txt").read_text().strip()
-        rollout(evaluator, "seen", f"{task}/{episodes[0].name}", load_prepared_episode(episodes[0]),
-                load_prepared_episode(episodes[1]), instruction, args.max_chunks, args.seed, cases,
-                oracle=args.oracle_progress)
+    if args.fixed_cases:
+        if args.oracle_progress:
+            parser.error("--fixed-cases already uses the fixed case's DTW progress")
+        cases = evaluate_fixed_cases(evaluator, args.fixed_cases, args.data_dir, args.split, args.seed)
+    else:
+        cases = []
+        for task in TRAIN_TASKS:
+            episodes = sorted(
+                (args.data_dir / args.split / task).glob("episode*"),
+                key=lambda path: int(path.name.removeprefix("episode")),
+            )
+            if len(episodes) < 2:
+                raise ValueError(f"Need two {args.split} episodes for {task}")
+            instruction = (episodes[0] / "instruction.txt").read_text().strip()
+            rollout(evaluator, "seen", f"{task}/{episodes[0].name}", load_prepared_episode(episodes[0]),
+                    load_prepared_episode(episodes[1]), instruction, args.max_chunks, args.seed, cases,
+                    oracle=args.oracle_progress)
 
-    heldout = lambda episode: load_raw_episode(
-        args.heldout_dir / "data" / f"episode{episode}.hdf5", args.source_fps, args.target_fps,
-    )
-    heldout_task = args.heldout_dir.parent.name
-    demo = heldout(args.heldout_demo_episode)
-    for episode in [] if args.oracle_progress else args.heldout_episodes:
-        instruction = json.loads(
-            (args.heldout_dir / "instructions" / f"episode{episode}.json").read_text()
-        )["seen"][0]
-        rollout(evaluator, "heldout", f"{heldout_task}/episode{episode}", heldout(episode), demo,
-                instruction, args.max_chunks, args.seed, cases)
-        if episode == args.heldout_episodes[0]:
-            # Control: same observations with an unrelated task's demonstration. Matching
-            # errors mean the policy ignores the demonstration video.
-            other_task = next(iter(TRAIN_TASKS))
-            other = sorted((args.data_dir / "val" / other_task).glob("episode*"))[1]
-            rollout(evaluator, "wrong_demo", f"{heldout_task}/episode{episode}+{other_task}_demo",
-                    heldout(episode), load_prepared_episode(other), instruction,
-                    args.max_chunks, args.seed, cases,
-                    observed_name=f"{heldout_task}/episode{episode}")
+        heldout = lambda episode: load_raw_episode(
+            args.heldout_dir / "data" / f"episode{episode}.hdf5", args.source_fps, args.target_fps,
+        )
+        heldout_task = args.heldout_dir.parent.name
+        demo = heldout(args.heldout_demo_episode)
+        for episode in [] if args.oracle_progress else args.heldout_episodes:
+            instruction = json.loads(
+                (args.heldout_dir / "instructions" / f"episode{episode}.json").read_text()
+            )["seen"][0]
+            rollout(evaluator, "heldout", f"{heldout_task}/episode{episode}", heldout(episode), demo,
+                    instruction, args.max_chunks, args.seed, cases)
+            if episode == args.heldout_episodes[0]:
+                # Control: same observations with an unrelated task's demonstration.
+                other_task = next(iter(TRAIN_TASKS))
+                other = sorted((args.data_dir / "val" / other_task).glob("episode*"))[1]
+                rollout(evaluator, "wrong_demo", f"{heldout_task}/episode{episode}+{other_task}_demo",
+                        heldout(episode), load_prepared_episode(other), instruction,
+                        args.max_chunks, args.seed, cases,
+                        observed_name=f"{heldout_task}/episode{episode}")
 
     args.output_dir.mkdir(parents=True)
     summary = summarize(cases)

@@ -183,6 +183,37 @@ class CustomDataset(Dataset):
                 excluded_count, original_len, exclude_json
             )
 
+        self.fixed_samples = None
+        configured_fixed_samples = getattr(args, 'fixed_samples', None)
+        if configured_fixed_samples:
+            path_to_item = {
+                os.path.realpath(item['video_dir']): item for item in self.data
+            }
+            fixed_data = []
+            self.fixed_samples = []
+            for sample in configured_fixed_samples:
+                episode_path = os.path.realpath(sample['episode_path'])
+                demo_episode_path = os.path.realpath(sample['demo_episode_path'])
+                if episode_path not in path_to_item:
+                    raise ValueError(f"Fixed-sample episode is absent from data_path: {episode_path}")
+                if not osp.isdir(demo_episode_path):
+                    raise FileNotFoundError(f"Fixed-sample demonstration episode not found: {demo_episode_path}")
+                frame = int(sample['frame'])
+                anchor = int(sample['demo_window_anchor'])
+                if frame < 0 or anchor < 0:
+                    raise ValueError(f"Invalid fixed-sample frame/anchor: {sample}")
+                fixed_data.append(path_to_item[episode_path])
+                self.fixed_samples.append({
+                    'frame': frame,
+                    'demo_episode_path': demo_episode_path,
+                    'demo_window_anchor': anchor,
+                })
+            self.data = fixed_data
+            logging.info(
+                "[CustomDataset] Fixed-sample mode: %d explicit episode/frame pairs",
+                len(self.fixed_samples),
+            )
+
         # weights
         dataset_weights = {
             # Sorted by dataset name (matching train_video_1node.sh order)
@@ -1917,7 +1948,10 @@ class CustomDataset(Dataset):
 
     # ==================== End of JSON Mode Helper Methods ====================
 
-    def random_frames_to_tensor(self, views_paths, T, action_prompt=None, action_frames_list=None, dataset_name=None):
+    def random_frames_to_tensor(
+        self, views_paths, T, action_prompt=None, action_frames_list=None,
+        dataset_name=None, forced_start_idx=None,
+    ):
         """
         Sample frames from all camera views simultaneously using shared frame indices.
 
@@ -1954,14 +1988,27 @@ class CustomDataset(Dataset):
                     logging.error(f"   Parent directory: {osp.dirname(first_path)}")
             raise ValueError(f"Insufficient frames: need {T}, got {len(primary_paths)}")
 
-        start_idx = random.randint(0, len(primary_paths) - T)
+        max_start_idx = len(primary_paths) - T
+        if forced_start_idx is None:
+            if max_start_idx < 0:
+                raise ValueError(f"Insufficient frames: need {T}, got {len(primary_paths)}")
+            start_idx = random.randint(0, max_start_idx)
+        else:
+            start_idx = int(forced_start_idx)
+            if not 0 <= start_idx < len(primary_paths):
+                raise ValueError(
+                    f"Forced start frame {start_idx} is outside [0, {len(primary_paths) - 1}]"
+                )
 
         # Build frame indices from action_frames_list or continuous fallback
         if action_frames_list is not None:
             frame_indices = []
             cumulative = start_idx
             for af in action_frames_list:
-                frame_indices.append(cumulative)
+                frame_indices.append(
+                    min(cumulative, len(primary_paths) - 1)
+                    if forced_start_idx is not None else cumulative
+                )
                 cumulative += af
         else:
             print('warning: continuous sampling')
@@ -2263,7 +2310,7 @@ class CustomDataset(Dataset):
                 continue
         return None
 
-    def _preselect_task_video_peer(self, sample_paths_list, dataset_name):
+    def _preselect_task_video_peer(self, sample_paths_list, dataset_name, fixed_demo_path=None):
         """
         Pick a random valid peer episode from task_paths.json.
 
@@ -2295,9 +2342,22 @@ class CustomDataset(Dataset):
         if not candidates:
             return None, False
 
-        # Shuffle indices for random selection, then scan for first valid peer.
-        shuffled_indices = list(range(len(candidates)))
-        random.shuffle(shuffled_indices)
+        if fixed_demo_path is not None:
+            target = osp.realpath(fixed_demo_path)
+            matching_indices = [
+                idx for idx, path in enumerate(candidates)
+                if osp.realpath(path) == target
+            ]
+            if len(matching_indices) != 1:
+                raise ValueError(
+                    f"Fixed demonstration {target} must occur exactly once in "
+                    f"task_paths.json, found {len(matching_indices)}"
+                )
+            shuffled_indices = matching_indices
+        else:
+            # Shuffle indices for random selection, then scan for first valid peer.
+            shuffled_indices = list(range(len(candidates)))
+            random.shuffle(shuffled_indices)
 
         for idx in shuffled_indices:
             selected_path = candidates[idx]
@@ -2886,6 +2946,7 @@ class CustomDataset(Dataset):
         Returns:
             Sample dict or None if the sample should be skipped
         """
+        fixed_sample = self.fixed_samples[index] if self.fixed_samples is not None else None
         # JSON mode only: construct item dynamically from path data.
         scene = self._construct_json_item(index)
         # Lazily derive action component slices from col_map (same for all episodes,
@@ -2943,12 +3004,19 @@ class CustomDataset(Dataset):
         forced_drop_no_peer_progress = False
         if not (forced_drop_no_progress or forced_drop_no_task_video):
             pre_selected_task_idx, peer_has_progress = self._preselect_task_video_peer(
-                image_tokens_path, dataset_name
+                image_tokens_path, dataset_name,
+                fixed_demo_path=(
+                    fixed_sample['demo_episode_path'] if fixed_sample is not None else None
+                ),
             )
             if not peer_has_progress:
                 forced_drop_no_peer_progress = True
         will_drop_task_video = (forced_drop_no_progress or
                                 forced_drop_no_task_video or forced_drop_no_peer_progress)
+        if fixed_sample is not None and will_drop_task_video:
+            raise ValueError(
+                f"Fixed sample at frame {fixed_sample['frame']} cannot load its aligned demonstration"
+            )
 
         # Probabilistic task_video drop (per-sample, moved from model-side batch-level drop).
         # This ensures frame sampling strategy is consistent with the drop decision.
@@ -2986,6 +3054,7 @@ class CustomDataset(Dataset):
                 action_prompt=action,
                 action_frames_list=action_frames_per_step,
                 dataset_name=dataset_name,
+                forced_start_idx=(fixed_sample['frame'] if fixed_sample is not None else None),
             )
             (
                 action_tokens,
@@ -2999,6 +3068,7 @@ class CustomDataset(Dataset):
                 views_images, frames_num,
                 action_frames_list=action_frames_per_step,
                 dataset_name=dataset_name,
+                forced_start_idx=(fixed_sample['frame'] if fixed_sample is not None else None),
             )
             (
                 _,
@@ -3045,12 +3115,22 @@ class CustomDataset(Dataset):
         if not drop_task_video:
             n_views = len(views_images)
             max_frames_range = self.task_max_frames[n_views]
-            current_max_frames = random.randint(max_frames_range[0], max_frames_range[1])
+            current_max_frames = (
+                max_frames_range[1] if fixed_sample is not None
+                else random.randint(max_frames_range[0], max_frames_range[1])
+            )
 
             # anchor_frame is shared across all views for temporal alignment.
             # When max_frames == T, all keyframes align 1:1 with agent frames → anchor must be 0.
             # When max_frames > T, start from 1 (not 0) so frame-level shift has buffer.
-            if current_max_frames == self.T:
+            if fixed_sample is not None:
+                anchor_frame = fixed_sample['demo_window_anchor']
+                if not 1 <= anchor_frame <= current_max_frames - self.T:
+                    raise ValueError(
+                        f"Fixed demo-window anchor {anchor_frame} is invalid for "
+                        f"{current_max_frames} keyframes and {self.T} agent frames"
+                    )
+            elif current_max_frames == self.T:
                 anchor_frame = 0
             elif current_max_frames >= self.T + 1:
                 anchor_frame = random.randint(1, current_max_frames - self.T)
@@ -3150,12 +3230,19 @@ class CustomDataset(Dataset):
                 f"target_action_len must be > 0, got T={self.T}, action_frames={self.action_frames}"
             )
             raw_action_len = len(scene["action"])
-            action_sample_indices = (
-                np.round(np.linspace(agent_frame_indices[0], agent_frame_indices[-1], target_action_len))
-                .astype(int)
-                .clip(0, raw_action_len - 1)
-                .tolist()
-            )
+            if fixed_sample is not None:
+                action_sample_indices = np.minimum(
+                    np.arange(agent_frame_indices[0] + 1,
+                              agent_frame_indices[0] + target_action_len + 1),
+                    raw_action_len - 1,
+                )
+            else:
+                action_sample_indices = (
+                    np.round(np.linspace(agent_frame_indices[0], agent_frame_indices[-1], target_action_len))
+                    .astype(int)
+                    .clip(0, raw_action_len - 1)
+                    .tolist()
+                )
             action_chunk = scene["action"][action_sample_indices]  # unnormalized raw
 
             # Normalize (and optionally convert to relative) after chunk selection.
@@ -3186,9 +3273,20 @@ class CustomDataset(Dataset):
             # Progress: frame-level task video position from load_task_video_frames.
             # At eval, model-predicted progress is used to advance the task video window.
             if not drop_task_video and frame_start_progress is not None:
-                action_progress = np.linspace(
-                    frame_start_progress, frame_end_progress, target_action_len
-                ).tolist()
+                if fixed_sample is not None:
+                    observed_span = max(agent_frame_indices[-1] - agent_frame_indices[0], 1)
+                    fractions = np.clip(
+                        (np.asarray(action_sample_indices) - agent_frame_indices[0]) / observed_span,
+                        0.0, 1.0,
+                    )
+                    action_progress = (
+                        frame_start_progress
+                        + fractions * (frame_end_progress - frame_start_progress)
+                    ).tolist()
+                else:
+                    action_progress = np.linspace(
+                        frame_start_progress, frame_end_progress, target_action_len
+                    ).tolist()
             else:
                 # task_video dropped — progress is meaningless, use 0.5 as neutral placeholder
                 action_progress = [0.5] * target_action_len

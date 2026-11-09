@@ -19,12 +19,16 @@ class MoT(nn.Module):
         self,
         mixtures: Dict[str, nn.Module],
         mot_checkpoint_mixed_attn: bool = True,
+        video_progress_keys: str = "legacy",
     ):
         super().__init__()
         if not mixtures:
             raise ValueError("`mixtures` cannot be empty.")
         if "video" not in mixtures or "action" not in mixtures:
             raise ValueError("`mixtures` must include both 'video' and 'action' experts.")
+        if video_progress_keys not in ("legacy", "mask"):
+            raise ValueError(f"Unknown video_progress_keys policy: {video_progress_keys}")
+        self.video_progress_keys = video_progress_keys
 
         self.mixtures = nn.ModuleDict(mixtures)
         self.expert_order = list(self.mixtures.keys())
@@ -179,6 +183,17 @@ class MoT(nn.Module):
                 tv_mask_dyn = context_payload.get("task_video_mask")
                 if tv_mask_dyn is not None and tv_mask_dyn.dim() == 3:
                     tv_mask_dyn = tv_mask_dyn.unsqueeze(1)
+                if self.video_progress_keys == "mask":
+                    if tv_context_dyn.shape[1] < 2:
+                        raise ValueError("Masking video progress keys requires demonstration tokens")
+                    if tv_mask_dyn is None:
+                        tv_mask_dyn = torch.ones(
+                            (1, 1, 1, tv_context_dyn.shape[1]), dtype=torch.bool, device=x.device,
+                        )
+                    else:
+                        tv_mask_dyn = tv_mask_dyn.clone()
+                    # Keep progress queries and action conditioning; only block video K/V feedback.
+                    tv_mask_dyn[..., 0] = False
                 q_freqs_dyn = context_payload.get("q_freqs")
                 k_freqs_dyn = context_payload.get("task_video_freqs")
                 tv_out_dyn, _ = block.task_video_cross_attn(

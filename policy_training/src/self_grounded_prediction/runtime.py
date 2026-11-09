@@ -112,6 +112,7 @@ def create_self_grounded_predictor(
     noise_clean_progress_scale: float = 0.1,
     action_self_attn_to_task_video: bool = False,
     visual_encoder=None,
+    video_progress_keys: str = "legacy",
 ):
     from .models.wan22.self_grounded_predictor_joint import SelfGroundedPredictorJoint
 
@@ -211,6 +212,7 @@ def create_self_grounded_predictor(
         noise_clean_progress_scale=float(noise_clean_progress_scale),
         action_self_attn_to_task_video=bool(action_self_attn_to_task_video),
         visual_encoder_config=visual_encoder_config,
+        video_progress_keys=video_progress_keys,
     )
 
 

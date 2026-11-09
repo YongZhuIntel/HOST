@@ -330,8 +330,8 @@ reserved 20.0 GiB，每步（4 个微批次）约 27 秒。`run_robotwin_xpu_ove
 
 **偶发的动作 loss 尖峰。** 第一次 rank 32 过拟合训练前 40 步正常（loss 约 1），第 41 步某个
 微批次的动作 loss 达到 1.6e7。用相同种子重跑，前 40 步 loss 一致到小数点后约 3 位，但 60 步
-内再未出现尖峰（最大 4.9）。说明爆炸由 XPU 运行间的数值噪声触发，而不是权重逐渐变坏；具体
-是哪一层尚未定位。因此新增三项保护：
+内再未出现尖峰（最大 4.9）。这只能说明运行间数值差异会影响尖峰复现，
+不能排除模型的放大路径或权重状态问题；2026-11-06 的固定现场诊断见下文。三项保护：
 
 - `--max-skipped-microbatches N`（默认 0，仍为原来的直接中止）：动作 loss 超过
   `--max-action-loss` 的微批次最多跳过 N 个（不做反向传播），再出现就中止。跳过记录写入
@@ -342,6 +342,145 @@ reserved 20.0 GiB，每步（4 个微批次）约 27 秒。`run_robotwin_xpu_ove
   分别以训练时状态、关闭全部 LoRA、逐组关闭 LoRA 回放该样本，并把动作专家逐层输出幅度写入
   `replay.json`。回放一个已保存现场时复现出了原动作 loss（4.903 对 4.900）。
 - 评估器把归一化动作输出截断到训练目标的范围 [-1, 1]，输出超过 1.5 时打印警告。
+
+**RMS 续训尖峰的放大源（2026-11-06）。** 从 `robotwin_overfit_20261106_094251`
+恢复的 checkpoint 实际没有动作/视频 LoRA，不能用新脚本的默认 LoRA 配置解释本次运行。
+背景、完整定位经过、修复选择及后续长训/质量评估结论集中记录于
+[阶段记录（2026-11-07）](../docs/robotwin_xpu_feedback_investigation_20261107.md)。
+固定第 341、343 步保存的权重、样本及 Torch CPU/XPU RNG，得到以下动作 loss：
+
+| 消融 | step 341 | step 343 |
+|---|---:|---:|
+| 原路径 | 1.872e8 | 1.131e7 |
+| 仅屏蔽视频第 0 层动态 cross-attn 的 progress key | 1.020 | 2.206 |
+| 仅屏蔽视频第 7 层的 progress key | 6.141e7 | 2.637e7 |
+| 视频各层动态 K/V context 做无仿射 LayerNorm | 1.059 | 2.570 |
+
+触发点是视频第 0 层的 progress 自反馈：CPU FP32 回放中，progress query 的第 15 个
+head（0 起始）的注意力有约 99.6% 落在自身 key 上。后续未标准化的 `[progress|task_video]`
+经 V/O 投影、残差回写，演示 token 也被放大，再作为动态 context 传入动作专家。
+第 7 层是明显放大点，第 11/12 层 K 投影首次超过 1000 是结果，不是起点。
+第 0/7/10 层同输入、同权重的 CPU FP32 输出峰值与 XPU bf16 相差不到 2%，
+表明这条放大路径不是仅由 XPU 算子错误产生；完整 FP32 模型尚未测试。
+清零/更换 proprio、关闭 autocast、math SDPA 均未消除尖峰。
+
+上述消融保留了演示视频、动作侧 progress 通路，**仅用于诊断**。
+它不证明策略质量或训练稳定性；下一步应显式配置反馈处理，并验证训练/推理一致性、
+梯度、短步训练和恢复，而不是提高 loss 阈值或跳过额度。当前 skip 不补足有效微批次，
+仍按原 accumulation 缩放；正常最大 loss 也不包含被跳过的尖峰，不能作为稳定性证明。
+报告在容器 `/llm/models/HOST/validation/rms_feedback_layers_{341,343}/`。
+回放脚本保存全部逐层 trace 和无视频 LoRA 时的单层 CPU FP32 对照。
+在 **Docker `test-image_zy_b8.1_conda` 的 `HOST_Policy`** 中复现（约 2 分钟，输出目录必须不存在）：
+
+```bash
+cd /llm/zhuyong/vla/HOST
+ulimit -n 65536
+OMP_NUM_THREADS=4 /root/miniforge3/envs/HOST_Policy/bin/python \
+  policy_training/scripts/replay_robotwin_xpu_spike.py \
+  --case /llm/models/HOST/robotwin_overfit_20261106_094251/train_resume_step400/spike_case_step341_0.pt \
+  --diagnose-amplification \
+  --output-dir /llm/models/HOST/validation/rms_feedback_manual_341
+```
+
+**显式处理 progress K/V 反馈。** 用户选择的方案为
+`--video-progress-keys mask`：屏蔽视频每层 `prepend_cross_attn` 的 progress key，
+保留 progress query、演示 keys、动作侧 progress key，以及隔离的进度去噪分支。
+处理放在 MoT 的共享 post-block 路径，训练、checkpoint 反向重算及推理使用相同逻辑；
+不新增参数，不改变权重文件格式。
+
+- 新训练默认 `legacy`，旧 checkpoint 缺字段也按 `legacy` 加载。
+- 新设置保存到 `config.model.video_progress_keys`；评估器及 server 自动继承。
+- 续训未指定该参数时继承 checkpoint；只有显式指定才能切换，切换会打印 warning，
+  并写入训练报告 `feedback_policy_transition`。其余恢复配置仍严格匹配，
+  不重置 qpos 权重、optimizer、sampler 或 RNG。
+- 过拟合/续训 shell 支持 `VIDEO_PROGRESS_KEYS=mask`，默认不更改既有行为。
+  验证期间使用 `--max-skipped-microbatches 0`，不靠跳过掩盖异常。
+
+有界验证脚本会依次运行指定尖峰现场的生产路径前向/反向、从源 checkpoint 恢复
+3 次更新、保存后再恢复 1 次更新（不重复指定策略，用于验证自动继承），
+最后用评估器严格加载并做 2 步扩散推理 smoke test。该检查不评估成功率或长训稳定性。
+预计约 5–10 分钟，需约 35 GB 新 checkpoint 空间；输出必须是新目录。
+执行环境：**Docker `test-image_zy_b8.1_conda`，conda `HOST_Policy`**。
+
+```bash
+cd /llm/zhuyong/vla/HOST
+ulimit -n 65536
+OMP_NUM_THREADS=4 /root/miniforge3/envs/HOST_Policy/bin/python \
+  policy_training/scripts/validate_robotwin_xpu_feedback.py \
+  --resume /llm/models/HOST/robotwin_overfit_20261106_094251/train/step_200 \
+  --spike-case /llm/models/HOST/robotwin_overfit_20261106_094251/train_resume_step400/spike_case_step341_0.pt \
+  --spike-case /llm/models/HOST/robotwin_overfit_20261106_094251/train_resume_step400/spike_case_step343_1.pt \
+  --output-dir /llm/models/HOST/validation/rms_feedback_manual_short_resume
+```
+
+输出包括各阶段日志、`train/step_203/`、`resume/step_204/`、
+`inference_report.json` 和最终 `validation_report.json`；原 checkpoint 和失败续训目录不变。
+
+2026-11-06 实测通过：第 341/343 步现场动作 loss 为 `0.950/2.421`，
+全部可训练梯度有限；从 step_200 更新至 step_203（12 个微批次），最大动作 loss
+`5.633`、总 loss `1.608–2.754`。保存后自动继承策略恢复 step_204（4 个微批次），
+最大动作 loss `1.693`，总 loss `1.469`；无跳过，动作头和 qpos 编码器均更新，
+峰值 allocated `18.621 GiB`。26 个 optimizer 状态计数均保留并加 1，
+sampler cursor 按有效微批次推进至 8。评估器严格加载并完成真实推理，
+输出 `[24,22]` 且动作/进度均有限；60 次视频 cross-attn 的 progress key 全部屏蔽，
+60 次动作 cross-attn 保留 progress key。报告在容器
+`/llm/models/HOST/validation/rms_feedback_short_resume_20261106/validation_report.json`。
+该目录的 `resume/step_204/` 是可恢复的新 checkpoint；未启动长训。
+
+**受监控长训（手动启动）。** `run_robotwin_xpu_feedback_long.sh` 默认从上述 step_204
+恢复至 step_404（200 次更新），沿用 lr=1e-4、accumulation=4、RMS/clip=5、
+固定跨度和无 LoRA 配置；开启视频 progress key 屏蔽、零跳过。
+每 50 步及最后一步保存，预计约 1.2–1.7 小时、约 85 GB 新 checkpoint 空间。
+这仍是 8 回合过拟合数据的稳定性验证，不是全量训练或成功率验收。
+在 Docker `test-image_zy_b8.1_conda` 的 `HOST_Policy` 环境执行：
+
+```bash
+cd /llm/zhuyong/vla/HOST
+RUN_DIR=/llm/models/HOST/robotwin_feedback_long_$(date +%Y%m%d_%H%M%S) \
+  bash policy_training/scripts/run_robotwin_xpu_feedback_long.sh
+```
+
+可用 `RESUME_FROM`、`MAX_STEPS`、`SAVE_EVERY`、`RUN_DIR` 覆盖恢复路径、
+总目标步数、保存间隔及输出目录；恢复 checkpoint 的其他配置必须与脚本匹配。
+`random` 初始化参数在恢复时不会重新初始化权重。
+异常会中止，不提高阈值或自动重启；从最后带 `complete.json` 的 checkpoint
+恢复前须先检查异常原因。日志为 `<RUN_DIR>/train.log`。
+
+2026-11-06 长训 `robotwin_feedback_long_20261106_143530` 已完成 step_205–404：
+200 次更新 / 800 个微批次，耗时约 70 分钟，零跳过；最大动作 loss `20.433`，
+总 loss 前 50 步均值 `2.154`、后 50 步 `1.389`。250/300/350/400/404 的
+checkpoint 均有完整标记，视频 progress key 屏蔽保持生效。这只证明该运行未复现
+先前的数值爆炸，下一步必须检查策略质量。
+
+**长训前后质量对比。** `run_robotwin_xpu_feedback_eval.sh` 用相同 seed=0、
+每回合最多 6 个按时间排序的片段，对 step_204 / step_404 分别运行开环动作与未来视频评估。
+两者都使用已保存的屏蔽配置，避免将配置变化和训练效果混淆；包含训练任务、
+留出 click_bell 和错误演示动作对照。动作比较固定跨度 24 的路径 MAE 与保持当前 qpos，
+视频比较 `pred_span24` PSNR 与复制当前帧（不以 best-span 代替固定跨度指标）。
+输出 `comparison.json`、各评估的 `summary.json` / `cases.json` 及画面对比图；
+脚本核对前后样本配对与指标有限性。它不是仿真闭环或成功率验收。
+在同一 Docker/conda 环境手动复现（预计约 20–30 分钟，输出目录必须不存在）：
+
+```bash
+cd /llm/zhuyong/vla/HOST
+OUTPUT=/llm/models/HOST/validation/feedback_quality_$(date +%Y%m%d_%H%M%S) \
+  bash policy_training/scripts/run_robotwin_xpu_feedback_eval.sh
+```
+
+配对实测报告：容器
+`/llm/models/HOST/validation/feedback_quality_20261106_2351/comparison.json`。
+step_204 → step_404，训练任务 19 个片段路径 MAE `0.14044 → 0.10587 rad`
+（下降 24.6%，保持当前 qpos 为 `0.10691`）；但 16/19 片段仍差于保持，
+四个任务只有 lift_pot 的任务均值优于保持。留出 click_bell 6 个片段
+`0.28039 → 0.21330 rad`（下降 23.9%），仍差于保持 `0.07449`，且 6/6 均更差。
+训练任务夹爪 MAE `0.13192 → 0.13990`，未随手臂指标改善。
+训练任务头/腕相机固定跨度视频 PSNR `16.36/16.05 → 16.44/16.17 dB`，
+仍低于复制当前帧 `19.24/22.24 dB`；正确/错误演示的留出回合动作 MAE
+分别 `0.11561/0.12064 rad`，不足以证明策略正确利用演示。
+因此当前只通过数值稳定性，未通过策略质量或闭环验收。
+建议保留 step_404 作为稳定基线，下一轮在相同数据、反馈屏蔽和 seed 下做
+可训练容量（动作/视频 LoRA）受控对照及短步验证；冻结视频专家是否限制质量
+仍是假设，不能把这些指标直接当作因果证明或直接启动更大规模训练。
 
 **诊断结果与视频专家 LoRA。** rank 32 的动作 LoRA 只把过拟合路径误差从 0.163 降到 0.155
 （基线 0.041）。两项诊断都指向被冻结的视频专家：

@@ -22,7 +22,7 @@ import numpy as np
 from omegaconf import OmegaConf
 import torch
 
-from prepare_robotwin_xpu_data import DELTA_KEYS, WIDTHS, write_json
+from prepare_robotwin_xpu_data import DELTA_KEYS, TRAIN_TASKS, WIDTHS, write_json
 from validate_robotwin_xpu import build_config, load_released_weights
 from self_grounded_prediction.datasets.custom.mydatasets import CustomCollator
 from self_grounded_prediction.models.wan22.lora import LORA_EXPERTS, BlockLoRA
@@ -32,12 +32,55 @@ from self_grounded_prediction.utils.pytorch_utils import resolve_torch_device
 logger = logging.getLogger(__name__)
 
 
+def load_fixed_sample_specs(path: Path, data_dir: Path) -> list[dict]:
+    cases = json.loads(path.read_text())
+    if not isinstance(cases, dict) or not isinstance(cases.get("cases"), list) or not cases["cases"]:
+        raise ValueError(f"Fixed-sample file must contain a non-empty 'cases' list: {path}")
+    specs = []
+    for case in cases["cases"]:
+        task = case["task"]
+        if task not in TRAIN_TASKS:
+            raise ValueError(f"Unknown fixed-sample task: {task}")
+        episode = int(case["episode"])
+        demo_episode = int(case["demo_episode"])
+        frame = int(case["frame"])
+        anchor = int(case.get("demo_window_anchor", 3))
+        if min(episode, demo_episode, frame, anchor) < 0:
+            raise ValueError(f"Fixed-sample indices must be non-negative: {case}")
+        episode_path = data_dir / "train" / task / f"episode{episode}"
+        demo_path = data_dir / "train" / task / f"episode{demo_episode}"
+        for directory in (episode_path, demo_path):
+            if not directory.is_dir():
+                raise FileNotFoundError(f"Fixed-sample episode directory not found: {directory}")
+        episode_data = json.loads(
+            (episode_path / f"{episode_path.name}.json").read_text()
+        )["data"]
+        if frame + 1 >= len(episode_data):
+            raise ValueError(
+                f"Fixed-sample frame {frame} has no following action frame in {episode_path}"
+            )
+        task_paths = json.loads((episode_path / "task_paths.json").read_text()).get("same", [])
+        if sum(Path(candidate).resolve() == demo_path.resolve() for candidate in task_paths) != 1:
+            raise ValueError(
+                f"Fixed demonstration {demo_path} must occur exactly once in "
+                f"{episode_path / 'task_paths.json'}"
+            )
+        specs.append({
+            "episode_path": str(episode_path.resolve()),
+            "frame": frame,
+            "demo_episode_path": str(demo_path.resolve()),
+            "demo_window_anchor": anchor,
+        })
+    return specs
+
+
 def build_training_config(args):
     config = build_config(args.model_root.resolve(), 10)
     config.data = OmegaConf.load(args.data_dir / "data_config.yaml").data
     config.model.mot_checkpoint_mixed_attn = True
     config.model.video_dit_config.use_gradient_checkpointing = True
     config.model.action_dit_config.use_gradient_checkpointing = True
+    config.model.video_progress_keys = args.video_progress_keys or "legacy"
     config.device = args.device
     config.stage = 1
     config.learning_rate = args.learning_rate
@@ -64,11 +107,31 @@ def build_training_config(args):
             # ambiguous from the observation; same-speed RoboTwin demos do not need them.
             config.data[split].sampling_interval_min_mult = 1.0
             config.data[split].sampling_interval_max_mult = 1.0
+    if args.fixed_samples:
+        if not args.fixed_chunk_span:
+            raise ValueError("--fixed-samples requires --fixed-chunk-span")
+        config.data.train.fixed_samples = load_fixed_sample_specs(args.fixed_samples, args.data_dir)
+        config.data.train.task_video_random_offset = False
+        config.data.train.task_video_drop_prob = 0.0
     config.max_action_loss = args.max_action_loss
     config.mixed_precision = "bf16"
     config.seed = args.seed
     config.output_dir = str(args.output_dir.resolve())
     return config
+
+
+def resolve_feedback_policy(config, previous, requested):
+    old_policy = previous.model.get("video_progress_keys", "legacy") if previous is not None else "legacy"
+    policy = requested if requested is not None else old_policy
+    if policy not in ("legacy", "mask"):
+        raise ValueError(f"Unknown video_progress_keys policy: {policy}")
+    config.model.video_progress_keys = policy
+    transition = None
+    if previous is not None and policy != old_policy:
+        transition = {"from": old_policy, "to": policy}
+        logger.warning("Explicit resume behavior change: video_progress_keys %s -> %s; "
+                       "weights/optimizer/RNG are preserved", old_policy, policy)
+    return transition
 
 
 def initialize_qpos_encoder(model, mode: str, *, resuming: bool) -> None:
@@ -157,7 +220,9 @@ def dump_spike_case(path, model, loras, config, sample, rng_before, step, action
 
 
 def train(args):
-    if args.max_steps < 1 or args.gradient_accumulation_steps < 1 or args.save_every < 1:
+    if (args.max_steps < 1 or args.gradient_accumulation_steps < 1
+            or args.save_every < 1
+            or (args.save_every_updates is not None and args.save_every_updates < 1)):
         raise ValueError("Steps, accumulation and save interval must be positive")
     if not np.isfinite(args.learning_rate) or args.learning_rate <= 0:
         raise ValueError("Learning rate must be finite and positive")
@@ -165,8 +230,14 @@ def train(args):
         raise ValueError("max_action_loss must be finite and positive")
     if not np.isfinite(args.proprio_lr_scale) or args.proprio_lr_scale <= 0:
         raise ValueError("proprio_lr_scale must be finite and positive")
-    if args.probe and args.max_steps * args.gradient_accumulation_steps > 10:
-        raise ValueError("Probe is limited to 10 forward/backward microbatches")
+    if args.probe:
+        resumed_step = 0
+        if args.resume:
+            if not (args.resume / "complete.json").is_file():
+                raise ValueError(f"Incomplete checkpoint: {args.resume}")
+            resumed_step = int(json.loads((args.resume / "complete.json").read_text())["step"])
+        if (args.max_steps - resumed_step) * args.gradient_accumulation_steps > 10:
+            raise ValueError("Probe is limited to 10 forward/backward microbatches")
     if resource.getrlimit(resource.RLIMIT_NOFILE)[0] < 4096:
         raise RuntimeError("Raise this shell's file limit first: ulimit -n 65536")
     if args.output_dir.exists():
@@ -195,6 +266,8 @@ def train(args):
     torch.manual_seed(args.seed)
     torch.xpu.manual_seed_all(args.seed)
     config = build_training_config(args)
+    previous = OmegaConf.load(args.resume / "config.yaml") if args.resume else None
+    feedback_transition = resolve_feedback_policy(config, previous, args.video_progress_keys)
     args.output_dir.mkdir(parents=True)
     OmegaConf.save(config, args.output_dir / "config.yaml")
     dataset = instantiate(config.data.train)
@@ -234,13 +307,25 @@ def train(args):
     if args.resume:
         if not (args.resume / "complete.json").is_file():
             raise ValueError(f"Incomplete checkpoint: {args.resume}")
-        previous = OmegaConf.load(args.resume / "config.yaml")
         previous_values = OmegaConf.to_container(previous, resolve=True)
         current_values = OmegaConf.to_container(config, resolve=True)
+        previous_values["model"].setdefault("video_progress_keys", "legacy")
+        if feedback_transition:
+            previous_values["model"]["video_progress_keys"] = config.model.video_progress_keys
         for split, values in previous_values["data"].items():
             # qpos_delta_clip was added later; older qpos-delta runs used 1.0.
             if "qpos_delta_clip" in current_values["data"].get(split, {}):
                 values.setdefault("qpos_delta_clip", 1.0)
+            if args.fixed_samples and split == "train":
+                if "fixed_samples" not in values:
+                    values["fixed_samples"] = current_values["data"][split]["fixed_samples"]
+                    logger.warning("Explicit resume change: restricting training to %d fixed samples",
+                                   len(values["fixed_samples"]))
+                if values.get("task_video_random_offset", True) and not current_values["data"][split][
+                    "task_video_random_offset"
+                ]:
+                    values["task_video_random_offset"] = False
+                    logger.warning("Explicit resume change: disable random offsets for fixed demo windows")
         # Runs saved before these options existed used their current defaults.
         legacy_defaults = {"action_mode": "absolute", "proprio_lr_scale": 1.0,
                            "action_lora": None, "video_lora": None}
@@ -284,6 +369,8 @@ def train(args):
         step_loss = 0.0
         max_action_loss = 0.0
         proprio_grad_max = 0.0
+        sigma_loss_sums = [0.0] * 4
+        sigma_counts = [0] * 4
         for _ in range(args.gradient_accumulation_steps):
             if cursor == len(order):
                 random.shuffle(order)
@@ -317,6 +404,12 @@ def train(args):
                     del sample, loss
                     continue
                 max_action_loss = max(max_action_loss, action_loss)
+                action_sigma = float(losses["sigma_action"])
+                if not 0.0 <= action_sigma <= 1.0:
+                    raise ValueError(f"Action sigma must be in [0, 1], got {action_sigma}")
+                sigma_bucket = min(int(action_sigma * 4), 3)
+                sigma_loss_sums[sigma_bucket] += action_loss
+                sigma_counts[sigma_bucket] += 1
                 (loss / args.gradient_accumulation_steps).backward()
                 proprio_grad = model.proprio_encoder.weight.grad
                 if proprio_grad is None or not torch.isfinite(proprio_grad).all():
@@ -333,6 +426,15 @@ def train(args):
             "peak_allocated_gib": torch.xpu.max_memory_allocated(device) / 2**30,
             "peak_reserved_gib": torch.xpu.max_memory_reserved(device) / 2**30,
             "last_microbatch_losses": {key: value for key, value in losses.items() if key.startswith("loss_")},
+            "action_loss_by_sigma": {
+                f"[{index * 0.25:.2f},{(index + 1) * 0.25:.2f}{']' if index == 3 else ')'}": {
+                    "count": sigma_counts[index],
+                    "mean_loss": (
+                        sigma_loss_sums[index] / sigma_counts[index] if sigma_counts[index] else None
+                    ),
+                }
+                for index in range(4)
+            },
             "max_microbatch_action_loss": max_action_loss, "proprio_grad_absmax": proprio_grad_max,
             "skipped_microbatches": sum(item["step"] == step for item in skipped),
         }
@@ -341,7 +443,12 @@ def train(args):
         observed_losses.append(step_loss)
         max_observed_action_loss = max(max_observed_action_loss, max_action_loss)
         logger.info("Stage 1: %s", metrics)
-        if not args.probe and (step % args.save_every == 0 or step == args.max_steps):
+        should_save = (
+            (step - start_step) % args.save_every_updates == 0
+            if args.save_every_updates is not None
+            else step % args.save_every == 0
+        )
+        if not args.probe and (should_save or step == args.max_steps):
             save_training_checkpoint(
                 model, optimizer, config, step, {"order": order, "cursor": cursor},
                 args.output_dir / f"step_{step}", loras,
@@ -366,6 +473,8 @@ def train(args):
         "convergence": "not_evaluated",
         "qpos_encoder_init": args.qpos_encoder_init, "qpos_encoder_updated": proprio_updated,
         "action_mode": args.action_mode, "proprio_lr_scale": args.proprio_lr_scale,
+        "video_progress_keys": config.model.video_progress_keys,
+        "feedback_policy_transition": feedback_transition,
         "loras": {name: lora.config for name, lora in loras.items()},
         "lora_updated": lora_updated,
         "skipped_microbatches": skipped,
@@ -385,9 +494,16 @@ def main():
     parser.add_argument("--max-steps", type=int, default=2)
     parser.add_argument("--gradient-accumulation-steps", type=int, default=1)
     parser.add_argument("--save-every", type=int, default=100)
+    parser.add_argument("--save-every-updates", type=int,
+                        help="Save every N updates after the resume point instead of using global step numbers")
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", type=Path, help="Local trusted Stage 1 step directory, including training_state.pt")
+    parser.add_argument("--fixed-samples", type=Path,
+                        help="JSON case list to train only specified frames with fixed demonstrations")
+    parser.add_argument("--video-progress-keys", choices=["legacy", "mask"],
+                        help="Video dynamic cross-attention progress K/V policy; new runs default to legacy, "
+                             "resume inherits checkpoint policy unless explicitly overridden")
     parser.add_argument("--probe", action="store_true", help="Up to 10 microbatches, without large checkpoint writes")
     parser.add_argument("--activation-offload", action=argparse.BooleanOptionalAction, default=True,
                         help="Offload tensors saved for backward to CPU to fit a B60")
