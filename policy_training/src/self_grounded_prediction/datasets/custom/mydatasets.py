@@ -20,6 +20,7 @@ from .view_config import DATASET_INSTRUCTION_FILENAME
 
 # Import path transformation configuration for JSON mode
 from .path_transforms_config import get_path_transforms
+from .task_video_alignment import aligned_keyframes
 
 # Import normalization constants for x2robot action data
 from .constant import DATA_WARNING_FLAGS
@@ -2537,51 +2538,11 @@ class CustomDataset(Dataset):
 
         # Step 2: Core alignment - find task frames for anchor positions (x, x+1, x+2, ...)
         # that best match the first self.T agent progresses
-        aligned_task_indices = []
-        for i in range(min(self.T, len(agent_progresses_list))):
-            agent_prog = agent_progresses_list[i]
-            # Find task frame with closest progress
-            distances = np.abs(task_progresses_array - agent_prog)
-            closest_idx = int(np.argmin(distances))
-            aligned_task_indices.append(closest_idx)
-
-        # Verify we have enough aligned indices
-        if len(aligned_task_indices) < min(self.T, len(agent_progresses_list)):
-            need = min(self.T, len(agent_progresses_list))
-            self._data_warn(
-                _wk,
-                f"{_ltv} fail_reason=align_indices_short aligned={len(aligned_task_indices)} "
-                f"need={need} agent_prog_len={len(agent_progresses_list)} "
-                f"selected_path={selected_path!r}",
-            )
-            return None, None, None
-
-        # Step 3: Initialize sampled_indices with anchor_frame at the anchor position
-        sampled_indices = [None] * max_frames
-        # Place the aligned frames at positions starting from anchor_frame
-        for i, task_idx in enumerate(aligned_task_indices):
-            if anchor_frame + i < max_frames:
-                sampled_indices[anchor_frame + i] = task_idx
-
-        # Step 4: Backward sampling - fill frames before anchor with random intervals
-        current_idx = aligned_task_indices[0]  # Start from first aligned frame
-        for pos in range(anchor_frame - 1, -1, -1):
-            # Random interval based on multipliers
-            interval = random.randint(int(self.action_frames * self.sampling_interval_min_mult),
-                                      int(self.action_frames * self.sampling_interval_max_mult))
-            current_idx = max(0, current_idx - interval)
-            sampled_indices[pos] = current_idx
-
-        # Step 5: Forward sampling - fill frames after the aligned region with random intervals
-        last_aligned_pos = anchor_frame + len(aligned_task_indices) - 1
-        if last_aligned_pos < max_frames - 1:
-            current_idx = aligned_task_indices[-1]  # Start from last aligned frame
-            for pos in range(last_aligned_pos + 1, max_frames):
-                # Random interval based on multipliers
-                interval = random.randint(int(self.action_frames * self.sampling_interval_min_mult),
-                                          int(self.action_frames * self.sampling_interval_max_mult))
-                current_idx = min(task_total_frames - 1, current_idx + interval)
-                sampled_indices[pos] = current_idx
+        sampled_indices = aligned_keyframes(
+            task_progresses_array, agent_progresses_list[:self.T], max_frames, anchor_frame,
+            int(self.action_frames * self.sampling_interval_min_mult),
+            int(self.action_frames * self.sampling_interval_max_mult),
+        )
 
         # Step 6: Validation - ensure all indices are valid
         if any(idx is None or idx < 0 or idx >= task_total_frames for idx in sampled_indices):

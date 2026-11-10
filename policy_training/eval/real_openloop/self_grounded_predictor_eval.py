@@ -44,6 +44,7 @@ from action_utils import (
     relative_to_absolute,
 )
 from self_grounded_prediction.datasets.custom.mydatasets import CustomDataset
+from self_grounded_prediction.datasets.custom.task_video_alignment import aligned_keyframes
 from self_grounded_prediction.models.wan22.helpers.loader import load_wan22_text_encoder
 from self_grounded_prediction.models.wan22.lora import LORA_EXPERTS, BlockLoRA
 from self_grounded_prediction.utils.pytorch_utils import resolve_torch_device
@@ -108,6 +109,8 @@ class SelfGroundedPredictorEval:
         static_trans_threshold: float = 0.01,
         static_gripper_threshold: float = 0.01,
         task_video_static_threshold_ratio: float = 0.5,
+        task_window_mode: str = "centered_uniform",
+        task_window_anchor: int = 3,
     ):
         """
         Args:
@@ -122,6 +125,8 @@ class SelfGroundedPredictorEval:
             device: Torch device (for example, "xpu:0", "cuda:0", "cpu", or "auto").
             text_device: Optional separate device for the UMT5 text encoder
                          (for example, "xpu:1" or "cpu"); defaults to `device`.
+            task_window_mode: centered_uniform (legacy) or training_dtw (oracle diagnostics).
+            task_window_anchor: Fixed training_dtw keyframe anchor; default 3.
         """
         self.device = str(resolve_torch_device(device))
         self.diffusion_steps = diffusion_steps
@@ -134,6 +139,12 @@ class SelfGroundedPredictorEval:
         self.static_trans_threshold = static_trans_threshold
         self.static_gripper_threshold = static_gripper_threshold
         self.task_video_static_threshold_ratio = task_video_static_threshold_ratio
+        if task_window_mode not in ("centered_uniform", "training_dtw"):
+            raise ValueError(f"Unknown task_window_mode: {task_window_mode}")
+        if task_window_mode == "training_dtw" and (remove_static_frames or not use_task_video):
+            raise ValueError("training_dtw requires task video and unfiltered DTW metadata")
+        self.task_window_mode = task_window_mode
+        self.task_window_anchor = task_window_anchor
 
         # ---- Load training config ----
         config_path = osp.join(checkpoint_dir, "config.yaml")
@@ -299,6 +310,7 @@ class SelfGroundedPredictorEval:
         self.task_total_frames = None
         self.predicted_task_frame_idx = None
         self.current_sampled_indices = None
+        self._training_window_progress = None
 
         # ---- Cached context (encode_prompt result) ----
         self._cached_context = None       # (context, context_mask) tuple
@@ -350,6 +362,7 @@ class SelfGroundedPredictorEval:
         self.predicted_task_frame_idx = None
         self.current_sampled_indices = None
         self.current_video_indices = None
+        self._training_window_progress = None
         self._cached_context = None
         self._cached_prompt = None
 
@@ -582,6 +595,12 @@ class SelfGroundedPredictorEval:
         Training labels mark where the agent chunk's start/end fall among the window's
         video frames; predictions are decoded the same way (index = (p + 1) / 2 * (T - 1)).
         """
+        if getattr(self, "task_window_mode", "centered_uniform") == "training_dtw":
+            # With no random sub-segment shift, training labels are the continuous
+            # anchor span, even when source frames repeat at episode boundaries.
+            if self._training_window_progress is None:
+                raise RuntimeError("Build the training_dtw window before requesting its progress")
+            return self._training_window_progress.clone()
         video_indices = np.asarray(self.current_video_indices)
         span = max(len(video_indices) - 1, 1)
         values = []
@@ -589,6 +608,34 @@ class SelfGroundedPredictorEval:
             position = int(np.argmin(np.abs(video_indices - self._nearest_task_frame(progress))))
             values.append(2.0 * position / span - 1.0)
         return torch.tensor(values, dtype=torch.float32)
+
+    def _get_training_dtw_window(self, max_frames: int, oracle_progress: Sequence[float]):
+        if self._task_aligned_progress is None or self._task_frames is None:
+            raise RuntimeError("training_dtw requires decoded demo frames and aligned_progress")
+        progress = np.asarray(oracle_progress, dtype=float)
+        if (progress.shape != (2,) or not np.isfinite(progress).all()
+                or np.any((progress < 0) | (progress > 1))):
+            raise ValueError("training_dtw requires two finite DTW progress values in [0, 1]")
+        if self.frames != 2 or not 1 <= self.task_window_anchor <= max_frames - self.frames:
+            raise ValueError("training_dtw requires two agent keyframes and a valid interior anchor")
+        anchor = self.task_window_anchor
+        sampled = aligned_keyframes(
+            self._task_aligned_progress, progress, max_frames + 1, anchor,
+            self.action_frames, self.action_frames)
+        indices = CustomDataset._downsample_segments_to_vae_indices(
+            sampled, self.action_frames, self.action_video_freq_ratio, self.task_total_frames)
+        frames_per_segment = self.n_per_seg - 1
+        length = 1 + (max_frames - 1) * frames_per_segment
+        self.current_sampled_indices = sampled
+        self.current_video_indices = indices[:length]
+        start = min(anchor * frames_per_segment, max(length - 1 - frames_per_segment, 0))
+        end = min(start + frames_per_segment, length - 1)
+        self._training_window_progress = torch.tensor(
+            [start / (length - 1), end / (length - 1)], dtype=torch.float32) * 2.0 - 1.0
+        return self._frames_to_video_tensor([
+            [np.asarray(frames[index], dtype=np.uint8) for index in self.current_video_indices]
+            for frames in self._task_frames
+        ])
 
     def _get_task_video_window(self, max_frames: int) -> Optional[torch.Tensor]:
         """Sample a window from loaded task video and build tensor.
@@ -1057,6 +1104,11 @@ class SelfGroundedPredictorEval:
         """
         steps = num_inference_steps or self.diffusion_steps
 
+        if (getattr(self, "task_window_mode", "centered_uniform") == "training_dtw"
+                and oracle_progress is None):
+            raise ValueError(
+                "training_dtw currently requires oracle_progress; predicted-progress "
+                "window alignment must be validated before free-running deployment")
         # Phase 1: Input validation + preprocessing
         input_image = self._preprocess_image(observations)  # [1, 3, H_total, W]
         proprio = self._normalize_joints(joints)             # [1, D_joint]
@@ -1078,7 +1130,10 @@ class SelfGroundedPredictorEval:
             if oracle_progress is not None:
                 # Place the window where perfect progress tracking would have put it.
                 self.predicted_task_frame_idx = self._nearest_task_frame(oracle_progress[0])
-            task_video_tensor = self._get_task_video_window(max_frames)
+            if getattr(self, "task_window_mode", "centered_uniform") == "training_dtw":
+                task_video_tensor = self._get_training_dtw_window(max_frames, oracle_progress)
+            else:
+                task_video_tensor = self._get_task_video_window(max_frames)
             # Build multi-view PIL frames for visualization (all video_indices frames)
             if visualize and self._task_frames is not None:
                 task_window_pil_frames = []
