@@ -39,8 +39,14 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export PYTHONUNBUFFERED=1
 export XFORMERS_DISABLED=1
 
-echo "resume=${RESUME_FROM} target=${MAX_STEPS} fixed_cases=${CASES} run=${RUN_DIR}" \
+echo "resume=${RESUME_FROM} target=${MAX_STEPS} fixed_cases=${CASES} " \
+    "action_noise_sampling_shift=${ACTION_NOISE_SAMPLING_SHIFT:-train_shift} run=${RUN_DIR}" \
     | tee "${RUN_DIR}/launch.log"
+
+TRAINING_OVERRIDES=()
+if [[ -n "${ACTION_NOISE_SAMPLING_SHIFT:-}" ]]; then
+    TRAINING_OVERRIDES+=(--action-noise-sampling-shift "$ACTION_NOISE_SAMPLING_SHIFT")
+fi
 
 python policy_training/scripts/train_robotwin_xpu_stage1.py \
     --resume "$RESUME_FROM" \
@@ -59,6 +65,7 @@ python policy_training/scripts/train_robotwin_xpu_stage1.py \
     --video-progress-keys mask \
     --activation-offload \
     --max-action-loss 10000 --max-skipped-microbatches 0 \
+    "${TRAINING_OVERRIDES[@]}" \
     2>&1 | tee "${RUN_DIR}/train.log"
 
 for updates in 0 50 100 200; do
@@ -72,6 +79,7 @@ for updates in 0 50 100 200; do
         --fixed-cases "$CASES" \
         --data-dir "$DATA_DIR" \
         --static-hold-threshold 0.05 \
+        --task-window-mode training_dtw \
         --output-dir "${RUN_DIR}/memory_eval_step_${step}" \
         2>&1 | tee "${RUN_DIR}/memory_eval_step_${step}.log"
 done

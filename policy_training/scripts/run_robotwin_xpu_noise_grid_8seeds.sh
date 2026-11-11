@@ -29,4 +29,5 @@ python policy_training/scripts/diagnose_robotwin_xpu_noise_levels.py \
     --checkpoint-dir "$CHECKPOINT" \
     --output-dir "$OUTPUT" \
     --samples "$SAMPLES" \
-    --noise-seeds "$NOISE_SEEDS" 2>&1 | tee "${OUTPUT}.log"
+    --noise-seeds "$NOISE_SEEDS" \
+    "$@" 2>&1 | tee "${OUTPUT}.log"

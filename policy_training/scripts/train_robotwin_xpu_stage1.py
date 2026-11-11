@@ -81,6 +81,16 @@ def build_training_config(args):
     config.model.video_dit_config.use_gradient_checkpointing = True
     config.model.action_dit_config.use_gradient_checkpointing = True
     config.model.video_progress_keys = args.video_progress_keys or "legacy"
+    train_shift = float(config.model.action_scheduler.train_shift)
+    if args.action_noise_sampling_shift is not None:
+        if not np.isfinite(args.action_noise_sampling_shift) or args.action_noise_sampling_shift <= 0:
+            raise ValueError("--action-noise-sampling-shift must be finite and positive")
+        config.model.action_scheduler.sampling_shift = args.action_noise_sampling_shift
+    else:
+        configured_sampling_shift = config.model.action_scheduler.get("sampling_shift")
+        config.model.action_scheduler.sampling_shift = float(
+            train_shift if configured_sampling_shift is None else configured_sampling_shift
+        )
     config.device = args.device
     config.stage = 1
     config.learning_rate = args.learning_rate
@@ -132,6 +142,23 @@ def resolve_feedback_policy(config, previous, requested):
         logger.warning("Explicit resume behavior change: video_progress_keys %s -> %s; "
                        "weights/optimizer/RNG are preserved", old_policy, policy)
     return transition
+
+
+def resolve_action_sampling_shift_transition(previous_scheduler, current_scheduler, explicit_shift):
+    old_shift = float(previous_scheduler.get("sampling_shift", previous_scheduler["train_shift"]))
+    new_shift = float(current_scheduler["sampling_shift"])
+    if old_shift == new_shift:
+        return None
+    if explicit_shift is None:
+        raise ValueError(
+            "Resume action sampling shift differs; specify "
+            "--action-noise-sampling-shift to confirm this intentional change"
+        )
+    return {
+        "from": old_shift,
+        "to": new_shift,
+        "weight_shift_unchanged": float(previous_scheduler["train_shift"]),
+    }
 
 
 def initialize_qpos_encoder(model, mode: str, *, resuming: bool) -> None:
@@ -230,6 +257,10 @@ def train(args):
         raise ValueError("max_action_loss must be finite and positive")
     if not np.isfinite(args.proprio_lr_scale) or args.proprio_lr_scale <= 0:
         raise ValueError("proprio_lr_scale must be finite and positive")
+    if (args.action_noise_sampling_shift is not None
+            and (not np.isfinite(args.action_noise_sampling_shift)
+                 or args.action_noise_sampling_shift <= 0)):
+        raise ValueError("--action-noise-sampling-shift must be finite and positive")
     if args.probe:
         resumed_step = 0
         if args.resume:
@@ -268,6 +299,20 @@ def train(args):
     config = build_training_config(args)
     previous = OmegaConf.load(args.resume / "config.yaml") if args.resume else None
     feedback_transition = resolve_feedback_policy(config, previous, args.video_progress_keys)
+    sampling_shift_transition = (
+        resolve_action_sampling_shift_transition(
+            previous.model.action_scheduler, config.model.action_scheduler,
+            args.action_noise_sampling_shift,
+        )
+        if previous is not None else None
+    )
+    if sampling_shift_transition:
+        logger.warning(
+            "Explicit resume change: action noise sampling shift %g -> %g; "
+            "action training_weight still uses train_shift=%g",
+            sampling_shift_transition["from"], sampling_shift_transition["to"],
+            sampling_shift_transition["weight_shift_unchanged"],
+        )
     args.output_dir.mkdir(parents=True)
     OmegaConf.save(config, args.output_dir / "config.yaml")
     dataset = instantiate(config.data.train)
@@ -310,8 +355,15 @@ def train(args):
         previous_values = OmegaConf.to_container(previous, resolve=True)
         current_values = OmegaConf.to_container(config, resolve=True)
         previous_values["model"].setdefault("video_progress_keys", "legacy")
+        previous_values["model"]["action_scheduler"].setdefault(
+            "sampling_shift", previous_values["model"]["action_scheduler"]["train_shift"]
+        )
         if feedback_transition:
             previous_values["model"]["video_progress_keys"] = config.model.video_progress_keys
+        if sampling_shift_transition:
+            previous_values["model"]["action_scheduler"]["sampling_shift"] = (
+                config.model.action_scheduler.sampling_shift
+            )
         for split, values in previous_values["data"].items():
             # qpos_delta_clip was added later; older qpos-delta runs used 1.0.
             if "qpos_delta_clip" in current_values["data"].get(split, {}):
@@ -475,6 +527,9 @@ def train(args):
         "action_mode": args.action_mode, "proprio_lr_scale": args.proprio_lr_scale,
         "video_progress_keys": config.model.video_progress_keys,
         "feedback_policy_transition": feedback_transition,
+        "action_noise_sampling_shift": float(config.model.action_scheduler.sampling_shift),
+        "action_train_weight_shift": float(config.model.action_scheduler.train_shift),
+        "action_sampling_shift_transition": sampling_shift_transition,
         "loras": {name: lora.config for name, lora in loras.items()},
         "lora_updated": lora_updated,
         "skipped_microbatches": skipped,
@@ -516,6 +571,9 @@ def main():
                              "(prepare_robotwin_xpu_data.py --delta-norm rms)")
     parser.add_argument("--proprio-lr-scale", type=float, default=1.0,
                         help="Learning-rate multiplier for the qpos (proprio) encoder")
+    parser.add_argument("--action-noise-sampling-shift", type=float,
+                        help="Override only the action noise timestep sampling distribution; "
+                             "the configured train_shift continues to determine loss weights")
     parser.add_argument("--lora-rank", type=int, default=0,
                         help="Action-expert LoRA rank on the frozen transformer blocks (0 disables)")
     parser.add_argument("--lora-alpha", type=float,

@@ -81,20 +81,27 @@ def infer_rollout(
     frames: list[int],
     seed: int,
     steps: int,
+    task_window_mode: str = "centered_uniform",
 ) -> dict[int, np.ndarray]:
-    qpos, observations, _ = observed
-    evaluator.set_task_video_frames(demo[1], aligned_progress=None)
+    qpos, observations, progress = observed
+    aligned_progress = demo[2] if task_window_mode == "training_dtw" else None
+    evaluator.set_task_video_frames(demo[1], aligned_progress=aligned_progress)
     predictions = {}
     expected_frames = list(range(0, max(frames) + 1, evaluator.max_action_len))
     for frame in expected_frames:
         if frame + 1 >= len(qpos):
             raise ValueError(f"Frame {frame} is outside the observed episode")
+        kwargs = {}
+        if task_window_mode == "training_dtw":
+            end_frame = min(frame + evaluator.max_action_len, len(progress) - 1)
+            kwargs["oracle_progress"] = (progress[frame], progress[end_frame])
         prediction = evaluator.infer_real(
             observations={view: observations[view][frame] for view in VIEWS},
             joints=joints_dict(qpos[frame]),
             instruction=instruction,
             seed=seed,
             num_inference_steps=steps,
+            **kwargs,
         )
         if frame in frames:
             action = np.asarray(prediction["action_raw"], dtype=np.float32)
@@ -298,6 +305,8 @@ def main() -> None:
     parser.add_argument("--model-root", type=Path, default=Path("/llm/models/HOST"))
     parser.add_argument("--device", default="xpu:0")
     parser.add_argument("--text-device", default="xpu:1")
+    parser.add_argument("--task-window-mode", choices=["centered_uniform", "training_dtw"],
+                        default="centered_uniform")
     parser.add_argument("--static-hold-threshold", type=float, default=STATIC_HOLD_MAE_THRESHOLD)
     parser.add_argument("--resume", action="store_true",
                         help="Continue at the next fully completed episode in an existing output dir")
@@ -339,6 +348,7 @@ def main() -> None:
         views=VIEWS,
         device=args.device,
         text_device=args.text_device,
+        task_window_mode=args.task_window_mode,
     )
     if evaluator.diffusion_steps != 20 or evaluator.max_action_len != 24:
         raise ValueError(
@@ -439,16 +449,17 @@ def main() -> None:
                 seed_predictions = []
                 seed_zero = infer_rollout(
                     evaluator, observed, demo, instruction, frames, seed=0,
-                    steps=evaluator.diffusion_steps,
+                    steps=evaluator.diffusion_steps, task_window_mode=args.task_window_mode,
                 )
                 seed_predictions.append(seed_zero)
                 one_step = infer_rollout(
                     evaluator, observed, demo, instruction, frames, seed=0, steps=1,
+                    task_window_mode=args.task_window_mode,
                 )
                 for seed in range(1, 8):
                     seed_predictions.append(infer_rollout(
                         evaluator, observed, demo, instruction, frames, seed=seed,
-                        steps=evaluator.diffusion_steps,
+                        steps=evaluator.diffusion_steps, task_window_mode=args.task_window_mode,
                     ))
 
                 episode_rows = []
@@ -477,6 +488,7 @@ def main() -> None:
                 write_json(args.output_dir / "summary.json", {
                     "checkpoint_dir": str(args.checkpoint_dir),
                     "case_file": str(selected_file),
+                    "task_window_mode": args.task_window_mode,
                     "seed0": 0,
                     "ensemble_seeds": list(range(8)),
                     "one_step_inference_steps": 1,
@@ -496,6 +508,7 @@ def main() -> None:
     summary = {
         "checkpoint_dir": str(args.checkpoint_dir),
         "case_file": str(selected_file),
+        "task_window_mode": args.task_window_mode,
         "seed0": 0,
         "ensemble_seeds": list(range(8)),
         "one_step_inference_steps": 1,

@@ -39,7 +39,8 @@ VIDEO_SIGMAS = (0.0, 0.5, 1.0)
 
 
 def fixed_timestep(sigma: float, num_train_timesteps: int):
-    def sample(batch_size, device, dtype):
+    def sample(batch_size, device, dtype, shift_override=None):
+        del shift_override
         return torch.full((batch_size,), sigma * num_train_timesteps, device=device, dtype=dtype)
     return sample
 
@@ -53,6 +54,8 @@ def main() -> None:
     parser.add_argument("--model-root", type=Path, default=Path("/llm/models/HOST"))
     parser.add_argument("--device", default="xpu:0")
     parser.add_argument("--text-device", default="xpu:1")
+    parser.add_argument("--task-window-mode", choices=["centered_uniform", "training_dtw"],
+                        default="centered_uniform")
     args = parser.parse_args()
     args.output_dir.mkdir(parents=True, exist_ok=False)
     root = args.model_root
@@ -67,6 +70,7 @@ def main() -> None:
     evaluator = SelfGroundedPredictorEval(
         checkpoint_dir=str(args.checkpoint_dir), dataset_name=DATASET, views=VIEWS,
         device=args.device, text_device=args.text_device,
+        task_window_mode=args.task_window_mode,
     )
     model = evaluator.model
     model.eval()  # training mode only toggles checkpointing / attention logging, not numerics
@@ -112,6 +116,10 @@ def main() -> None:
             context_mask=batch["context_mask"].to(model.device), proprio=batch["proprio"].reshape(1, -1),
             task_video=batch["task_video"][0], num_inference_steps=evaluator.diffusion_steps, seed=0,
             test_action_with_infer_action=False, task_video_dropped=False,
+            progress_override=(
+                batch["progress_gt"][0] * 2.0 - 1.0
+                if args.task_window_mode == "training_dtw" else None
+            ),
         )
         row["full_sampling"] = float(np.abs(to_radians(result["action"].numpy()) - target).mean())
         rows.append(row)
@@ -123,6 +131,7 @@ def main() -> None:
         "full_sampling": statistics.mean(row["full_sampling"] for row in rows),
         "grid": {key: statistics.mean(row["grid"][key] for row in rows) for key in rows[0]["grid"]},
         "samples": len(rows), "checkpoint_dir": str(args.checkpoint_dir),
+        "task_window_mode": args.task_window_mode,
     }
     write_json(args.output_dir / "rows.json", rows)
     write_json(args.output_dir / "summary.json", summary)

@@ -22,7 +22,13 @@ from prepare_robotwin_xpu_data import dtw_progress, resample_indices
 from self_grounded_prediction.models.wan22.self_grounded_predictor import SelfGroundedPredictor
 from self_grounded_predictor_eval import SelfGroundedPredictorEval
 from self_grounded_prediction.trainer import Wan22Trainer
-from train_robotwin_xpu_stage1 import build_optimizer, dump_spike_case, initialize_qpos_encoder, resolve_feedback_policy
+from train_robotwin_xpu_stage1 import (
+    build_optimizer,
+    dump_spike_case,
+    initialize_qpos_encoder,
+    resolve_action_sampling_shift_transition,
+    resolve_feedback_policy,
+)
 from replay_robotwin_xpu_spike import LORA_GROUPS, lora_group, replay_attention_fp32
 from evaluate_robotwin_xpu_video import score_chunk
 from prepare_robotwin_xpu_data import DELTA_KEYS, qpos_delta_norm_fields
@@ -315,6 +321,18 @@ class RobotwinDeploymentTests(unittest.TestCase):
             initialize_qpos_encoder(model, "neutral", resuming=False)
         with self.assertRaisesRegex(ValueError, "Unknown qpos"):
             initialize_qpos_encoder(model, "unknown", resuming=False)
+
+    def test_action_sampling_shift_resume_requires_explicit_change_and_keeps_weight_shift(self):
+        old = {"train_shift": 5.0, "infer_shift": 5.0, "num_train_timesteps": 1000}
+        same = {**old, "sampling_shift": 5.0}
+        changed = {**old, "sampling_shift": 1.0}
+        self.assertIsNone(resolve_action_sampling_shift_transition(old, same, None))
+        with self.assertRaisesRegex(ValueError, "specify --action-noise-sampling-shift"):
+            resolve_action_sampling_shift_transition(old, changed, None)
+        self.assertEqual(
+            resolve_action_sampling_shift_transition(old, changed, 1.0),
+            {"from": 5.0, "to": 1.0, "weight_shift_unchanged": 5.0},
+        )
 
     def test_oracle_progress_maps_dtw_progress_to_window_positions(self):
         evaluator = SimpleNamespace(

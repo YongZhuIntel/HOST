@@ -1,3 +1,4 @@
+import math
 from typing import Any, Optional, Sequence, Union
 
 import torch
@@ -44,6 +45,7 @@ class SelfGroundedPredictor(torch.nn.Module):
         video_infer_shift: float = 5.0,
         video_num_train_timesteps: int = 1000,
         action_train_shift: float = 5.0,
+        action_sampling_shift: float | None = None,
         action_infer_shift: float = 5.0,
         action_num_train_timesteps: int = 1000,
         loss_lambda_video: float = 1.0,
@@ -166,6 +168,13 @@ class SelfGroundedPredictor(torch.nn.Module):
             num_train_timesteps=action_num_train_timesteps,
             shift=action_train_shift,
         )
+        self.action_sampling_shift = (
+            action_train_shift if action_sampling_shift is None else float(action_sampling_shift)
+        )
+        if not math.isfinite(self.action_sampling_shift) or self.action_sampling_shift <= 0:
+            raise ValueError(
+                f"action_sampling_shift must be finite and positive, got {self.action_sampling_shift}"
+            )
         self.infer_action_scheduler = WanContinuousFlowMatchScheduler(
             num_train_timesteps=action_num_train_timesteps,
             shift=action_infer_shift,
@@ -240,6 +249,7 @@ class SelfGroundedPredictor(torch.nn.Module):
         video_infer_shift: float = 5.0,
         video_num_train_timesteps: int = 1000,
         action_train_shift: float = 5.0,
+        action_sampling_shift: float | None = None,
         action_infer_shift: float = 5.0,
         action_num_train_timesteps: int = 1000,
         loss_lambda_video: float = 1.0,
@@ -320,6 +330,7 @@ class SelfGroundedPredictor(torch.nn.Module):
             video_infer_shift=video_infer_shift,
             video_num_train_timesteps=video_num_train_timesteps,
             action_train_shift=action_train_shift,
+            action_sampling_shift=action_sampling_shift,
             action_infer_shift=action_infer_shift,
             action_num_train_timesteps=action_num_train_timesteps,
             loss_lambda_video=loss_lambda_video,
@@ -952,6 +963,7 @@ class SelfGroundedPredictor(torch.nn.Module):
             batch_size=batch_size,
             device=self.device,
             dtype=action.dtype,
+            shift_override=self.action_sampling_shift,
         )
         noisy_action = self.train_action_scheduler.add_noise(action, noise_action, timestep_action)
         target_action = self.train_action_scheduler.training_target(

@@ -191,6 +191,10 @@ def create_self_grounded_predictor(
         video_infer_shift=float(video_scheduler.get("infer_shift", 5.0)),
         video_num_train_timesteps=int(video_scheduler.get("num_train_timesteps", 1000)),
         action_train_shift=float(action_scheduler["train_shift"]),
+        action_sampling_shift=(
+            float(action_scheduler["sampling_shift"])
+            if action_scheduler.get("sampling_shift") is not None else None
+        ),
         action_infer_shift=float(action_scheduler["infer_shift"]),
         action_num_train_timesteps=int(action_scheduler["num_train_timesteps"]),
         loss_lambda_video=float(loss.get("lambda_video", 1.0)),

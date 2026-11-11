@@ -2109,21 +2109,211 @@ lift_pot f0 在 dataset 输入路径（9.10 的 B）上也很差（20 步 0.042�
 
 这次修复确认了标准路径落差的主要来源，此前 9.12 的少步排序也需要以 9.14 为准（2 步 shift=3 最优）。
 
-#### 9.14.6 下一步
+#### 9.14.6 实现状态与下一步
 
-1. **先提交当前修改。** 窗口对齐、替换实验、确认脚本和测试都还未提交。
-2. **低 σ 训练对照**（代码准备约 30 分钟，用户手动运行 2 × 约 71 分钟）。
-   对齐后 20 步仍比 2 步差约 40%（0.0372 对 0.0224），所以这个问题依然存在。
-   - 新增“只改动作训练 shift”的选项。注意：`training_weight` 的归一化常数
-     `_y_min` / `_weight_norm_const` 依赖 shift。需要先决定是保持原权重函数（推荐，只改采样频率），
-     还是连同权重一起变，并在报告中写明。
-   - 从 step_804 出发：对照组配置不变，实验组只改动作训练 shift，各 200 次更新。
-   - 评估统一用 `training_dtw` oracle 路径：A 网格 + 四种设置。
-     重点看 σ=0.1 的 teacher 误差、20 步与 2 步的差距、lift_pot f0。
-3. **自由进度窗口对齐的设计**（与第 2 项并行，只写代码和 CPU 测试，不占 XPU）：
-   - 闭环时维护一个全局进度估计：用模型预测的窗口内进度，结合当前窗口的帧索引，
-     换算成演示视频中的全局位置；下一步再用 `aligned_keyframes` 按这个位置构造窗口。
-   - 验证必须用随机锚点训练的 checkpoint（step_404），不能用记忆测试的 checkpoint。
-   - 通过条件：在 step_404 上，自由进度的开环误差接近 oracle 路径，且进度估计不随步数漂移。
-4. **之后的全量训练**需要把以下几点作为默认配置一并评估：
-   训练对齐窗口、少步推理候选、低 σ 对照的结论，以及只保存可训练参数的 checkpoint 格式。
+代码已准备，以下区分 CPU/静态验证与尚待用户在空闲 XPU 上执行的模型实验。
+
+**低 σ 动作噪声采样对照：**
+
+- 新增 `--action-noise-sampling-shift`。续训未显式给该选项时保持 checkpoint 原行为；
+  显式给出时只改变动作噪声 timestep 的采样频率。`train_shift`、
+  `_y_min`、`_weight_norm_const` 和 `training_weight()` 均保持原值，
+  因此两组对照的是 σ 抽样分布，不是 loss 权重曲线。
+- 训练 runner 的 `ACTION_NOISE_SAMPLING_SHIFT` 可选值用于区分两组；
+  从 step_804 各训练 200 次更新，控制组 shift=5，实验组 shift=1。
+  必须先后运行，不能在两个进程间并发占用 `xpu:0`。
+- 记忆测试 runner 的逐 checkpoint 固定片段评估已指定
+  `--task-window-mode training_dtw`。另外噪声网格 runner 接受额外参数，
+  比较时应传入 `--task-window-mode training_dtw`；四设置基线用
+  `run_robotwin_xpu_sampling_confirmation.sh --task-window-mode training_dtw`。
+- 两组训练与逐 checkpoint 固定片段评估已整合为串行 runner。
+  它先运行 shift=5 对照组，再运行 shift=1 实验组；每组从同一个 step_804
+  出发训练 200 次更新，并在 step_804/854/904/1004 上运行
+  `training_dtw` 固定片段评估。两个组之间不会并发占用 `xpu:0`。
+
+  在 `test-image_zy_b8.1_conda` 中激活 `HOST_Policy` 后，在仓库根目录运行：
+
+  ```bash
+  bash policy_training/scripts/run_robotwin_xpu_noise_sampling_ab.sh
+  ```
+
+  默认从 `/llm/models/HOST/robotwin_memory_test_20261109_164405/train/step_804`
+  恢复，输出写入新建的 `/llm/models/HOST/robotwin_noise_sampling_ab_<时间戳>/`
+  下的 `control_shift5/` 和 `low_sigma_shift1/`。若 checkpoint 或输出根目录不同，
+  可在命令前覆盖 `RESUME_FROM=...`、`RUN_ROOT=...`；也可覆盖 `DATA_DIR`、
+  `MODEL_ROOT`、`CASES`。输出根目录必须不存在，避免覆盖已有实验结果。脚本
+  预检 checkpoint 和固定样本清单后才开始运行；任一组失败时会停止，不会继续下一组。
+  两组全部结束后，噪声网格 A 和四设置确认评估仍需分别按对应 runner 执行，
+  并统一传入 `--task-window-mode training_dtw`，不能将中间固定片段评估当作完整比较。
+
+- 本轮 CPU 验证：shift=5 与 shift=1 的配置只在
+  `action_scheduler.sampling_shift` 不同，`train_shift=5` 不变；
+  50,000 次抽样中 σ<0.25 比例约从 6.25% 增至 25%。
+  定向单测通过。运行前尚未启动两组训练；完成结果另见 9.15。
+
+**自由进度驱动的训练式窗口：**
+
+- 新增 `training_dtw_predicted` 模式：首个窗口使用 `--initial-progress`
+  （默认 0）；之后只用模型预测的窗口进度换算 demo 全局进度，再以共享的
+  `aligned_keyframes` 规则构造后续窗口。旧默认 `centered_uniform` 和
+  具有真值进度的 `training_dtw` oracle 模式保持不变。
+- 新增 step_404 顺序诊断 runner，输出逐 chunk 的进度估计与动作误差。
+  CPU 验证了进度映射、8 个固定样本和输入元数据路径；不能据此声称模型进度准确、
+  误差接近 oracle 或长期不漂移。
+- 待 `xpu:0` 空闲后运行：
+
+  ```bash
+  bash policy_training/scripts/run_robotwin_xpu_predicted_window.sh
+  ```
+
+**回归验证：** RoboTwin 定向测试 87 项、动作噪声 shift 测试 3 项通过；
+相关 Python 文件 Pylance 语法检查通过，修改后的构造函数及 scheduler 签名调用
+均兼容；runner `bash -n`、CLI `--help` 和 `git diff --check` 通过。
+上述验证没有启动 XPU 训练或模型推理。
+
+后续评估需关注 σ=0.1 的 teacher 误差、20 步与 2 步的差距及 `lift_pot ep0 f0`；
+自由进度路径则单独检查进度漂移和相对 oracle 的动作误差。满足条件前，不调整部署默认值。
+
+#### 9.15 低 σ 动作噪声采样 A/B 结果（2026-11-12）
+
+**运行与完整性**
+
+- 输出根目录：`/llm/models/HOST/robotwin_noise_sampling_ab_20261111_130000/`。
+- 两组均从同一 step_804 恢复、各训练 200 updates，最终保存 step_1004；
+  逐片段评估均为 8/8，模式为 `training_dtw`。
+- 对照组 shift=5：`training_report.status=passed`，耗时 4243 秒，
+  skipped microbatches 为空，action loss 峰值 1.568。
+- 实验组 shift=1：`training_report.status=passed`，耗时 4197 秒，
+  skipped microbatches 为空，action loss 峰值 0.857。报告确认
+  `action_noise_sampling_shift=1`、`action_train_weight_shift=5`，
+  即只改变噪声采样频率，未改变权重 shift。
+- 两组 step_804 起点评估基本一致，确认同一起点和固定样本口径可比。
+  训练期仅做了每组一次 run，以下结果不能替代多训练 seed 重复。
+
+**固定片段结果**
+
+表中为 `arm_mae_rad`，越低越好；“20 步八 seed 均值”是先平均 8 个随机种子的
+预测再计分，不是 8 次误差的均值。
+
+| 更新步 | 推理指标 | shift=5 | shift=1 | shift=1 相对变化 |
+|---:|---|---:|---:|---:|
+| 804 | 1 步，全部片段 | 0.02782 | 0.02781 | -0.0% |
+| 804 | 20 步八 seed 均值，全部片段 | 0.03373 | 0.03375 | +0.1% |
+| 854 | 1 步，全部片段 | 0.02963 | 0.03006 | +1.5% |
+| 854 | 20 步八 seed 均值，全部片段 | 0.03339 | 0.02881 | -13.7% |
+| 904 | 1 步，全部片段 | 0.02706 | 0.02659 | -1.8% |
+| 904 | 20 步八 seed 均值，全部片段 | 0.02970 | 0.02466 | -17.0% |
+| 1004 | 1 步，全部片段 | 0.02162 | 0.02836 | +31.2% |
+| 1004 | 20 步 seed 0，全部片段 | 0.02727 | 0.03672 | +34.7% |
+| 1004 | 20 步八 seed 均值，全部片段 | 0.02509 | 0.03060 | +22.0% |
+
+step_1004 分组结果：
+
+| 推理方式 | 分组 | shift=5 | shift=1 | 相对变化 |
+|---|---|---:|---:|---:|
+| 1 步 seed 0 | 静止/近静止 | 0.01254 | 0.01136 | -9.4% |
+| 1 步 seed 0 | 运动 | 0.03071 | 0.04536 | +47.7% |
+| 20 步 seed 0 | 静止/近静止 | 0.01583 | 0.01209 | -23.6% |
+| 20 步 seed 0 | 运动 | 0.03871 | 0.06135 | +58.5% |
+| 20 步八 seed 均值 | 静止/近静止 | 0.01704 | 0.01245 | -27.0% |
+| 20 步八 seed 均值 | 运动 | 0.03314 | 0.04876 | +47.1% |
+
+`lift_pot ep0 f0` 的 20 步 seed 0 误差从 0.02642 降至 0.01772（-33%），
+但四个运动片段均恶化；其中 `stack_blocks_two ep0 f0` 从 0.02241 升至
+0.04868（+117%）。因此，低 σ 采样对静止记忆有正向迹象，却以运动片段性能为代价，
+整体结果不是改善。此前 step_854/904 的总体 20 步八 seed 均值一度改善，
+但到 step_1004 反转；不能只挑中间 checkpoint 宣称有效。
+
+step_1004 的八种子预测间平均手臂标准差：静止组 shift=5/1 为
+0.01221/0.01034 rad，运动组为 0.01860/0.01961 rad，全部样本为
+0.01541/0.01497 rad。总体变化很小，也没有证据表明 shift=1 普遍降低种子方差。
+
+**结论与后续验证**
+
+本 A/B 还不能判定“训练低噪声不足”假设成立：固定片段评估只比较 1 步和 20 步，
+没有测 teacher forcing 条件下各噪声 σ 的误差，也没有对照 2 步 shift=3/5。
+下一步应在两个 step_1004 checkpoint 上分别运行噪声网格和四设置确认评估，
+均使用 `training_dtw`，并串行使用 `xpu:0`：
+
+```bash
+BASE=/llm/models/HOST/robotwin_noise_sampling_ab_20261111_130000
+
+CHECKPOINT="$BASE/control_shift5/train/step_1004" \
+OUTPUT=/llm/models/HOST/validation/noise_grid_control_step1004 \
+SAMPLES=8 NOISE_SEEDS=8 \
+bash policy_training/scripts/run_robotwin_xpu_noise_grid_8seeds.sh \
+  --task-window-mode training_dtw
+
+CHECKPOINT="$BASE/low_sigma_shift1/train/step_1004" \
+OUTPUT=/llm/models/HOST/validation/noise_grid_low_sigma_step1004 \
+SAMPLES=8 NOISE_SEEDS=8 \
+bash policy_training/scripts/run_robotwin_xpu_noise_grid_8seeds.sh \
+  --task-window-mode training_dtw
+
+CHECKPOINT="$BASE/control_shift5/train/step_1004" \
+OUTPUT=/llm/models/HOST/validation/sampling_confirmation_control_step1004 \
+bash policy_training/scripts/run_robotwin_xpu_sampling_confirmation.sh \
+  --task-window-mode training_dtw --seeds 0 1 2 3
+
+CHECKPOINT="$BASE/low_sigma_shift1/train/step_1004" \
+OUTPUT=/llm/models/HOST/validation/sampling_confirmation_low_sigma_step1004 \
+bash policy_training/scripts/run_robotwin_xpu_sampling_confirmation.sh \
+  --task-window-mode training_dtw --seeds 0 1 2 3
+```
+
+完成后重点比较 σ=0.1 teacher 误差及 1/2/20 步结果，特别是静止段改善是否伴随
+运动段和运动量比继续恶化。在这组验证完成前，不建议继续增加低 σ 训练步数，
+也不调整默认推理设置。
+
+#### 9.15.1 复核与下一步（2026-11-12）
+
+**数据核对：9.15 的数字与原始文件一致。** 两组 `metrics.jsonl` 各 200 行（805–1004），跳过数为 0；
+四个 checkpoint 的 `memory_eval_step_*/summary.json` 全部片段结果与 9.15 表格相同。
+自由进度窗口诊断（`run_robotwin_xpu_predicted_window.sh`）**尚未运行**，`validation/` 下没有对应输出。
+
+**补充：训练日志里的分 σ loss 已经部分回答了 teacher 误差问题。**
+训练 loss 本身就是“真值加噪”条件下的误差，含 timestep 权重。取最后 40 次更新（160 个微批次），
+括号内为微批次数：
+
+| σ 档 | 对照 shift=5 | 实验 shift=1 |
+|---|---:|---:|
+| `[0, .25)` | 0.0548（13） | 0.0488（49） |
+| `[.25, .5)` | 0.0967（24） | 0.1392（46） |
+| `[.5, .75)` | 0.0841（37） | 0.1250（32） |
+| `[.75, 1]` | 0.0349（86） | 0.0699（33） |
+
+读法：
+
+1. 低 σ 样本多了约 4 倍，**低 σ 档的 loss 却几乎没降**（0.055 → 0.049，对照组只有 13 个样本，波动大）。
+   如果低 σ 误差只是“训练得太少”，样本量增加 4 倍应该有明显效果。
+2. 高 σ 档样本从 86 降到 33，**loss 翻倍**（0.035 → 0.070）。1 步推理和多步推理的前几步都在高 σ，
+   运动幅度主要在这里决定。这与运动片段恶化 47–58% 一致。
+3. 静止片段改善（-9% ~ -27%）的幅度有限，代价是高 σ 能力下降。
+
+**结论：**
+
+- shift=1 作为训练配置**否决**：step_1004 整体变差 22–35%，运动段全部恶化。
+- “低 σ 误差来自采样频率不足”这个假设**被削弱**：频率提高 4 倍，低 σ loss 基本不变。
+  更可能的原因是模型在低 σ 时没有充分利用带噪动作输入（9.10.6 的另一个假设），
+  这需要直接测试，单纯调整采样分布解决不了。
+- 9.15 提到 step_854/904 时 shift=1 一度更好、到 step_1004 反转。只跑了一次训练，
+  中间点的差异不能当作证据，同意 9.15 不挑中间 checkpoint 的做法。
+- **对照组本身持续进步**：继续训练 200 步后，1 步从 0.0278 降到 0.0216，20 步 seed 0 从 0.0342 降到 0.0273。
+  在 shift=5 下继续训练仍然有效。
+
+**对 9.15 建议的调整：** 9.15 计划在两个 step_1004 上各跑噪声网格和四设置确认，共 4 次运行。
+建议改为：
+
+1. **对照组 step_1004 做四设置确认**（约 25 分钟）。它是目前最好的 checkpoint，
+   这次确认作为新的固定样本基线，同时看 2 步 shift=3 是否仍然最好。
+2. **实验组不再做四设置确认。** 1 步和 20 步都已明显变差，2 步的结果改变不了“否决 shift=1”的结论。
+3. **噪声网格加一个“直接用带噪输入”的平凡基线**（约 15 分钟代码，两组各约 15 分钟运行）：
+   在同样的 σ 和噪声下，计算 x̂0 = z_t / (1 − σ) 的误差。这个估计器完全不看条件、只看带噪输入，
+   在 σ=0.1 时误差约为 0.11·|ε|。
+   - 如果模型在 σ=0.1 时比这个平凡基线还差，就直接证明网络没有利用带噪动作输入，
+     问题在于模型结构或条件方式，而不是训练量；
+   - 如果模型明显好于平凡基线，说明它确实在用输入，低 σ 的残差来自别处。
+   - 两组都跑，可以顺便看 shift=1 是否改变了“是否利用输入”。
+4. **自由进度窗口诊断**（step_404，已准备好，可与上面串行运行）。这是部署前的阻塞项，不依赖 1–3 的结果。
+
+在第 3 项有结论前，不再改动训练噪声分布或权重。下一轮训练配置先沿用 shift=5。

@@ -27,3 +27,34 @@ def aligned_keyframes(task_progress, agent_progress, max_frames, anchor,
         current = min(len(task) - 1, current + random.randint(interval_min, interval_max))
         sampled[pos] = current
     return sampled
+
+
+def progress_pair_at_frame(task_progress, current_progress, frame_step):
+    task = np.asarray(task_progress, dtype=float)
+    if (task.ndim != 1 or not len(task) or not np.isfinite(task).all()
+            or np.any((task < 0) | (task > 1))):
+        raise ValueError("Progress tracking requires a non-empty [0, 1] progress sequence")
+    if not np.isfinite(current_progress) or not 0 <= current_progress <= 1:
+        raise ValueError("Current task progress must be finite and in [0, 1]")
+    if frame_step <= 0:
+        raise ValueError("Progress tracking frame_step must be positive")
+    start = int(np.argmin(np.abs(task - current_progress)))
+    end = min(start + int(frame_step), len(task) - 1)
+    return [float(task[start]), float(task[end])]
+
+
+def map_window_progress(task_progress, video_indices, normalized_progress):
+    task = np.asarray(task_progress, dtype=float)
+    indices = np.asarray(video_indices, dtype=int)
+    prediction = np.asarray(normalized_progress, dtype=float)
+    if (task.ndim != 1 or not len(task) or not np.isfinite(task).all()
+            or np.any((task < 0) | (task > 1))):
+        raise ValueError("Progress tracking requires a non-empty [0, 1] progress sequence")
+    if (indices.ndim != 1 or not len(indices) or np.any(indices < 0)
+            or np.any(indices >= len(task))):
+        raise ValueError("Window video indices must be a non-empty valid index sequence")
+    if prediction.shape != (2,) or not np.isfinite(prediction).all():
+        raise ValueError("Predicted local progress must contain two finite values")
+    local_indices = ((np.clip(prediction, -1.0, 1.0) + 1.0) * 0.5
+                     * (len(indices) - 1)).astype(int)
+    return [float(task[indices[index]]) for index in local_indices]

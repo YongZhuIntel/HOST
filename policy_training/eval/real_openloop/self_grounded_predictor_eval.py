@@ -44,7 +44,11 @@ from action_utils import (
     relative_to_absolute,
 )
 from self_grounded_prediction.datasets.custom.mydatasets import CustomDataset
-from self_grounded_prediction.datasets.custom.task_video_alignment import aligned_keyframes
+from self_grounded_prediction.datasets.custom.task_video_alignment import (
+    aligned_keyframes,
+    map_window_progress,
+    progress_pair_at_frame,
+)
 from self_grounded_prediction.models.wan22.helpers.loader import load_wan22_text_encoder
 from self_grounded_prediction.models.wan22.lora import LORA_EXPERTS, BlockLoRA
 from self_grounded_prediction.utils.pytorch_utils import resolve_torch_device
@@ -111,6 +115,7 @@ class SelfGroundedPredictorEval:
         task_video_static_threshold_ratio: float = 0.5,
         task_window_mode: str = "centered_uniform",
         task_window_anchor: int = 3,
+        task_window_initial_progress: float = 0.0,
     ):
         """
         Args:
@@ -125,8 +130,10 @@ class SelfGroundedPredictorEval:
             device: Torch device (for example, "xpu:0", "cuda:0", "cpu", or "auto").
             text_device: Optional separate device for the UMT5 text encoder
                          (for example, "xpu:1" or "cpu"); defaults to `device`.
-            task_window_mode: centered_uniform (legacy) or training_dtw (oracle diagnostics).
+            task_window_mode: centered_uniform (legacy), training_dtw (oracle), or
+                training_dtw_predicted (closed-loop predicted progress).
             task_window_anchor: Fixed training_dtw keyframe anchor; default 3.
+            task_window_initial_progress: Initial normalized demo progress for predicted mode.
         """
         self.device = str(resolve_torch_device(device))
         self.diffusion_steps = diffusion_steps
@@ -139,12 +146,18 @@ class SelfGroundedPredictorEval:
         self.static_trans_threshold = static_trans_threshold
         self.static_gripper_threshold = static_gripper_threshold
         self.task_video_static_threshold_ratio = task_video_static_threshold_ratio
-        if task_window_mode not in ("centered_uniform", "training_dtw"):
+        if task_window_mode not in (
+                "centered_uniform", "training_dtw", "training_dtw_predicted"):
             raise ValueError(f"Unknown task_window_mode: {task_window_mode}")
-        if task_window_mode == "training_dtw" and (remove_static_frames or not use_task_video):
-            raise ValueError("training_dtw requires task video and unfiltered DTW metadata")
+        if (task_window_mode in ("training_dtw", "training_dtw_predicted")
+                and (remove_static_frames or not use_task_video)):
+            raise ValueError("training_dtw modes require task video and unfiltered DTW metadata")
+        if (not np.isfinite(task_window_initial_progress)
+                or not 0.0 <= task_window_initial_progress <= 1.0):
+            raise ValueError("task_window_initial_progress must be finite and in [0, 1]")
         self.task_window_mode = task_window_mode
         self.task_window_anchor = task_window_anchor
+        self.task_window_initial_progress = float(task_window_initial_progress)
 
         # ---- Load training config ----
         config_path = osp.join(checkpoint_dir, "config.yaml")
@@ -311,6 +324,7 @@ class SelfGroundedPredictorEval:
         self.predicted_task_frame_idx = None
         self.current_sampled_indices = None
         self._training_window_progress = None
+        self._estimated_task_progress = None
 
         # ---- Cached context (encode_prompt result) ----
         self._cached_context = None       # (context, context_mask) tuple
@@ -363,6 +377,7 @@ class SelfGroundedPredictorEval:
         self.current_sampled_indices = None
         self.current_video_indices = None
         self._training_window_progress = None
+        self._estimated_task_progress = None
         self._cached_context = None
         self._cached_prompt = None
 
@@ -451,6 +466,9 @@ class SelfGroundedPredictorEval:
 
         self._task_frames = views_frames
         self.task_total_frames = ref_count
+        if self.task_window_mode in ("training_dtw", "training_dtw_predicted"):
+            self._task_aligned_progress = self._load_episode_aligned_progress(episode_dir, ref_count)
+            self._estimated_task_progress = self.task_window_initial_progress
         self.task_video_loaded = True
         self.predicted_task_frame_idx = None
         logger.info(
@@ -571,17 +589,51 @@ class SelfGroundedPredictorEval:
             raise ValueError(
                 f"aligned_progress has {len(aligned_progress)} values for {frame_count} frames"
             )
+        if aligned_progress is not None:
+            aligned_progress = np.asarray(aligned_progress, dtype=float)
+            if (aligned_progress.ndim != 1 or not np.isfinite(aligned_progress).all()
+                    or np.any((aligned_progress < 0) | (aligned_progress > 1))):
+                raise ValueError("aligned_progress must be a finite sequence in [0, 1]")
+        if (self.task_window_mode in ("training_dtw", "training_dtw_predicted")
+                and aligned_progress is None):
+            raise ValueError("training_dtw modes require aligned_progress metadata")
         self.reset()
         self._task_aligned_progress = (
             None if aligned_progress is None else np.asarray(aligned_progress, dtype=float)
         )
         self._task_frames = view_frames
         self.task_total_frames = frame_count
+        if aligned_progress is not None:
+            self._task_aligned_progress = aligned_progress
+        if self.task_window_mode == "training_dtw_predicted":
+            self._estimated_task_progress = self.task_window_initial_progress
         self.task_video_loaded = True
         self.predicted_task_frame_idx = None
         logger.info(
             "[set_task_video_frames] Loaded %d frames x %d views from arrays",
             frame_count, len(self.views),
+        )
+
+    @staticmethod
+    def _load_episode_aligned_progress(episode_dir: str, frame_count: int) -> np.ndarray:
+        for name in ("info_dtw.json", "info.json"):
+            path = osp.join(episode_dir, name)
+            if not osp.isfile(path):
+                continue
+            with open(path) as stream:
+                metadata = json.load(stream)
+            values = metadata.get("aligned_progress")
+            if isinstance(values, dict):
+                values = [values[key] for key in sorted(values, key=lambda key: int(key))]
+            progress = np.asarray(values, dtype=float)
+            if (progress.shape != (frame_count,) or not np.isfinite(progress).all()
+                    or np.any((progress < 0) | (progress > 1))):
+                raise ValueError(
+                    f"Invalid aligned_progress in {path}: expected {frame_count} finite values in [0, 1]"
+                )
+            return progress
+        raise FileNotFoundError(
+            f"training_dtw modes require aligned_progress in {episode_dir}/info_dtw.json or info.json"
         )
 
     def _nearest_task_frame(self, progress: float) -> int:
@@ -636,6 +688,25 @@ class SelfGroundedPredictorEval:
             [np.asarray(frames[index], dtype=np.uint8) for index in self.current_video_indices]
             for frames in self._task_frames
         ])
+
+    def _predicted_window_progress(self) -> list[float]:
+        if self._task_aligned_progress is None:
+            raise RuntimeError("Predicted training_dtw mode requires aligned task progress")
+        if self._estimated_task_progress is None:
+            raise RuntimeError("Reset or load the task video before predicting its progress")
+        return progress_pair_at_frame(
+            self._task_aligned_progress,
+            self._estimated_task_progress,
+            self.action_frames,
+        )
+
+    def _update_predicted_window_progress(self, normalized_progress: Sequence[float]) -> None:
+        if self._task_aligned_progress is None or self.current_video_indices is None:
+            raise RuntimeError("Build a task window with aligned progress before updating progress")
+        _, end_progress = map_window_progress(
+            self._task_aligned_progress, self.current_video_indices, normalized_progress,
+        )
+        self._estimated_task_progress = end_progress
 
     def _get_task_video_window(self, max_frames: int) -> Optional[torch.Tensor]:
         """Sample a window from loaded task video and build tensor.
@@ -1104,11 +1175,14 @@ class SelfGroundedPredictorEval:
         """
         steps = num_inference_steps or self.diffusion_steps
 
-        if (getattr(self, "task_window_mode", "centered_uniform") == "training_dtw"
-                and oracle_progress is None):
+        task_window_mode = getattr(self, "task_window_mode", "centered_uniform")
+        if task_window_mode == "training_dtw" and oracle_progress is None:
             raise ValueError(
                 "training_dtw currently requires oracle_progress; predicted-progress "
                 "window alignment must be validated before free-running deployment")
+        if task_window_mode == "training_dtw_predicted" and oracle_progress is not None:
+            raise ValueError(
+                "training_dtw_predicted estimates progress from model outputs and does not accept oracle_progress")
         # Phase 1: Input validation + preprocessing
         input_image = self._preprocess_image(observations)  # [1, 3, H_total, W]
         proprio = self._normalize_joints(joints)             # [1, D_joint]
@@ -1117,6 +1191,7 @@ class SelfGroundedPredictorEval:
         task_video_tensor = None
         task_video_dropped = False
         task_window_pil_frames = None
+        training_window_progress_pair = None
         if self.use_task_video:
             if episode_dir is not None and not self.task_video_loaded:
                 self.set_task_video(episode_dir)
@@ -1130,8 +1205,13 @@ class SelfGroundedPredictorEval:
             if oracle_progress is not None:
                 # Place the window where perfect progress tracking would have put it.
                 self.predicted_task_frame_idx = self._nearest_task_frame(oracle_progress[0])
-            if getattr(self, "task_window_mode", "centered_uniform") == "training_dtw":
+            if task_window_mode == "training_dtw":
                 task_video_tensor = self._get_training_dtw_window(max_frames, oracle_progress)
+            elif task_window_mode == "training_dtw_predicted":
+                training_window_progress_pair = self._predicted_window_progress()
+                task_video_tensor = self._get_training_dtw_window(
+                    max_frames, training_window_progress_pair
+                )
             else:
                 task_video_tensor = self._get_task_video_window(max_frames)
             # Build multi-view PIL frames for visualization (all video_indices frames)
@@ -1188,7 +1268,8 @@ class SelfGroundedPredictorEval:
             test_action_with_infer_action=False,
             task_video_dropped=task_video_dropped,
             progress_override=(
-                None if oracle_progress is None else self._oracle_progress_override(oracle_progress)
+                None if oracle_progress is None or task_window_mode == "training_dtw_predicted"
+                else self._oracle_progress_override(oracle_progress)
             ),
         )
 
@@ -1241,9 +1322,13 @@ class SelfGroundedPredictorEval:
         progress_pred = result.get("progress")
         if progress_pred is not None:
             progress_pred = progress_pred.cpu().numpy() if hasattr(progress_pred, 'cpu') else progress_pred
+            if not np.isfinite(progress_pred).all():
+                raise ValueError("Model produced non-finite progress prediction")
             _start_progress = float(progress_pred[0])
             _end_progress = float(progress_pred[1])
         else:
+            if task_window_mode == "training_dtw_predicted":
+                raise RuntimeError("Model did not return progress required for predicted window alignment")
             _start_progress = 0.0
             _end_progress = 0.0
 
@@ -1257,6 +1342,8 @@ class SelfGroundedPredictorEval:
         if self.current_video_indices is not None:
             _abs_frame = self.current_video_indices[_pred_end_fi]
             self.predicted_task_frame_idx = _abs_frame
+            if task_window_mode == "training_dtw_predicted":
+                self._update_predicted_window_progress((_start_progress, _end_progress))
 
         # Phase 7: GT aligned computation (frame-level in video_indices)
         _gt_start_fi = None
@@ -1328,6 +1415,9 @@ class SelfGroundedPredictorEval:
             "pred_start_frame_idx": _pred_start_fi,
             "pred_end_frame_idx": _pred_end_fi,
         }
+        if task_window_mode == "training_dtw_predicted":
+            output["task_window_progress_pair"] = training_window_progress_pair
+            output["estimated_task_progress"] = self._estimated_task_progress
 
         if save_intermediates and "video" in result:
             output["predicted_video"] = result["video"]

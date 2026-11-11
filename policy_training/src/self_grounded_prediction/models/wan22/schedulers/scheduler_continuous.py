@@ -1,3 +1,5 @@
+import math
+
 import torch
 
 
@@ -28,11 +30,20 @@ class WanContinuousFlowMatchScheduler:
         norm_const = float(y_shifted_grid.mean().item())
         return y_min, norm_const
 
-    def sample_training_t(self, batch_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+    def sample_training_t(
+        self,
+        batch_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+        shift_override: float | None = None,
+    ) -> torch.Tensor:
         if batch_size <= 0:
             raise ValueError(f"`batch_size` must be positive, got {batch_size}")
+        shift = self.shift if shift_override is None else float(shift_override)
+        if not math.isfinite(shift) or shift <= 0:
+            raise ValueError(f"`sampling shift` must be finite and positive, got {shift}")
         u = torch.rand((batch_size,), device=device, dtype=torch.float32)
-        sigma = self._phi(u, self.shift)
+        sigma = self._phi(u, shift)
         timestep = sigma * float(self.num_train_timesteps)
         return timestep.to(dtype=dtype)
 
