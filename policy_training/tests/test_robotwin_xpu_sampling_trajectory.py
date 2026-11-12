@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from diagnose_robotwin_xpu_sampling_trajectory import (
     action_metrics, summarize, teacher_prediction, trace_sampling,
 )
+from diagnose_robotwin_xpu_noise_levels import teacher_prediction_and_noisy_input_baseline
 from self_grounded_prediction.models.wan22.schedulers.scheduler_continuous import (
     WanContinuousFlowMatchScheduler,
 )
@@ -126,6 +127,38 @@ class SamplingTrajectoryTests(unittest.TestCase):
         self.assertIs(model.train_action_scheduler.sample_training_t, original)
         self.assertIs(model.train_video_scheduler.sample_training_t, original)
         self.assertIs(model.action_expert.post_dit, post_dit)
+
+    def test_noisy_input_baseline_uses_actual_scheduler_input_and_sigma(self):
+        scheduler = WanContinuousFlowMatchScheduler()
+        expert = SimpleNamespace(post_dit=lambda x: x * 0.25)
+        model = SimpleNamespace(train_action_scheduler=scheduler, action_expert=expert)
+        clean = torch.tensor([[[0.25, -0.5]]], dtype=torch.bfloat16)
+        noise = torch.tensor([[[1.5, 0.75]]], dtype=torch.bfloat16)
+        timestep = torch.tensor([100.0], dtype=torch.bfloat16)
+        actual_noisy = scheduler.add_noise(clean, noise, timestep)
+        model.training_loss = lambda batch: expert.post_dit(
+            scheduler.add_noise(clean, noise, timestep))
+        original_add_noise = scheduler.add_noise
+        original_post_dit = expert.post_dit
+        prediction, baseline, sigma = teacher_prediction_and_noisy_input_baseline(model, {})
+        self.assertEqual(sigma, (timestep / 1000).item())
+        self.assertTrue(torch.equal(prediction, (actual_noisy * 0.25).float()))
+        self.assertTrue(torch.equal(baseline, actual_noisy.float() / (1.0 - sigma)))
+        self.assertEqual(scheduler.add_noise, original_add_noise)
+        self.assertIs(expert.post_dit, original_post_dit)
+
+    def test_noisy_input_baseline_is_undefined_at_full_noise(self):
+        scheduler = WanContinuousFlowMatchScheduler()
+        expert = SimpleNamespace(post_dit=lambda x: x)
+        model = SimpleNamespace(train_action_scheduler=scheduler, action_expert=expert)
+        clean = torch.ones(1, 1, 2)
+        noise = torch.zeros_like(clean)
+        model.training_loss = lambda batch: expert.post_dit(
+            scheduler.add_noise(clean, noise, torch.tensor([1000.0])))
+        prediction, baseline, sigma = teacher_prediction_and_noisy_input_baseline(model, {})
+        self.assertEqual(sigma, 1.0)
+        self.assertIsNone(baseline)
+        self.assertTrue(torch.equal(prediction, noise))
 
     def test_summary_uses_ratio_of_mean_motion_not_mean_ratios(self):
         rows = []
