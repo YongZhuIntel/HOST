@@ -22,6 +22,10 @@ from prepare_robotwin_xpu_data import dtw_progress, resample_indices
 from self_grounded_prediction.models.wan22.self_grounded_predictor import SelfGroundedPredictor
 from self_grounded_predictor_eval import SelfGroundedPredictorEval
 from self_grounded_prediction.trainer import Wan22Trainer
+from self_grounded_prediction.utils.stage1_checkpoint import (
+    file_sha256, load_trainable_checkpoint, save_trainable_checkpoint,
+    trainable_names, verify_frozen_base,
+)
 from train_robotwin_xpu_stage1 import (
     build_optimizer,
     dump_spike_case,
@@ -169,6 +173,52 @@ class RobotwinDeploymentTests(unittest.TestCase):
         torch.save(payload, checkpoint)
         with self.assertRaisesRegex(RuntimeError, "Missing key"):
             load_released_weights(model, checkpoint)
+
+    def test_trainable_checkpoint_restores_weights_and_rejects_bad_base(self):
+        names = ["mot", "proprio_encoder", "progress_encoder", "progress_decoder", "visual_encoder"]
+        model = torch.nn.Module()
+        for name in names:
+            setattr(model, name, torch.nn.Linear(2, 2))
+        model.visual_encoder.requires_grad_(False)
+        base = self.root / "base.pt"
+        torch.save({name: getattr(model, name).state_dict() for name in names}, base)
+        original = self.root / "original.pt"
+        with torch.no_grad():
+            model.mot.weight.add_(1)
+        torch.save({name: getattr(model, name).state_dict() for name in names}, original)
+        verify_frozen_base(model, original, base)
+        checkpoint = self.root / "delta.pt"
+        save_trainable_checkpoint(model, checkpoint, 12, base, file_sha256(base))
+        expected = trainable_names(model)
+        with torch.no_grad():
+            model.mot.weight.zero_()
+            model.visual_encoder.weight.zero_()
+        payload = load_trainable_checkpoint(model, checkpoint, expected_names=expected)
+        self.assertEqual(payload["step"], 12)
+        restored = torch.load(original, weights_only=True)
+        for name in names:
+            for key, tensor in getattr(model, name).state_dict().items():
+                torch.testing.assert_close(tensor, restored[name][key], rtol=0, atol=0)
+        with self.assertRaisesRegex(ValueError, "freeze policy"):
+            load_trainable_checkpoint(model, checkpoint, expected_names={})
+        with base.open("ab") as stream:
+            stream.write(b"changed")
+        with self.assertRaisesRegex(ValueError, "hash differs"):
+            load_trainable_checkpoint(model, checkpoint, expected_names=expected)
+
+    def test_trainable_checkpoint_rejects_changed_frozen_weights(self):
+        names = ["mot", "proprio_encoder", "progress_encoder", "progress_decoder", "visual_encoder"]
+        model = torch.nn.Module()
+        for name in names:
+            setattr(model, name, torch.nn.Linear(2, 2))
+        model.visual_encoder.requires_grad_(False)
+        base, source = self.root / "base.pt", self.root / "source.pt"
+        torch.save({name: getattr(model, name).state_dict() for name in names}, base)
+        with torch.no_grad():
+            model.visual_encoder.weight.add_(1)
+        torch.save({name: getattr(model, name).state_dict() for name in names}, source)
+        with self.assertRaisesRegex(ValueError, "Frozen checkpoint tensor differs"):
+            verify_frozen_base(model, source, base)
 
     def test_download_archive_integrity(self):
         data = b"test archive content"

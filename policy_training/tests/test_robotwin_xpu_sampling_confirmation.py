@@ -1,5 +1,7 @@
+import json
 from pathlib import Path
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -12,9 +14,34 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 from diagnose_robotwin_xpu_sampling_confirmation import (
     paired_results, run_prediction, score, summarize, target_pair,
 )
+from diagnose_robotwin_xpu_random_anchor import make_cases
 
 
 class SamplingConfirmationTests(unittest.TestCase):
+    def test_random_anchor_cases_are_reproducible_and_cover_each_episode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            train = root / "train"
+            paths = []
+            for task in range(4):
+                for episode in range(2):
+                    path = train / f"task{task}" / f"episode{episode}"
+                    path.mkdir(parents=True)
+                    paths.append(str(path))
+                    (path / f"{path.name}.json").write_text(json.dumps({"data": [{}] * 40}))
+                    (path / "task_paths.json").write_text(json.dumps(
+                        {"same": [str(path.parent / f"episode{1 - episode}")]}))
+            (train / "robotwin_aloha_joint_video_paths.json").write_text(json.dumps(paths))
+            fixed = root / "fixed.json"
+            fixed.write_text(json.dumps({"cases": [{"frame": 0}] * 8}))
+            cases = make_cases(fixed, root, 42, 2)
+            self.assertEqual(cases, make_cases(fixed, root, 42, 2))
+            self.assertEqual(len(cases["cases"]), 24)
+            random_cases = cases["cases"][8:]
+            self.assertEqual(len({(c["task"], c["episode"]) for c in random_cases}), 8)
+            self.assertTrue(all(0 <= c["frame"] < 16 for c in random_cases))
+            self.assertTrue(all(c["demo_episode"] != c["episode"] for c in random_cases))
+
     def test_target_pair_preserves_reference_and_end_padding(self):
         qpos = np.full((3, 14), 2.0, dtype=np.float32)
         qpos[1:, :6] = 8.0

@@ -4,6 +4,7 @@ from pathlib import Path
 import random
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 
 import numpy as np
@@ -18,6 +19,7 @@ import _ensure_project_src
 _ensure_project_src.ensure()
 
 from self_grounded_prediction.datasets.custom.task_video_alignment import (
+    advance_demo_frame,
     aligned_keyframes,
     map_window_progress,
     progress_pair_at_frame,
@@ -82,6 +84,67 @@ class TrainingWindowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "requires oracle_progress"):
             evaluator.infer_real({}, {}, "")
 
+    def test_oracle_window_can_predict_progress_without_oracle_override(self):
+        evaluator = self.evaluator()
+        evaluator.use_task_video = True
+        evaluator.task_video_loaded = True
+        evaluator.use_task_description = True
+        evaluator.task_max_frames = {1: [6, 6]}
+        evaluator.max_action_len = 2
+        evaluator._preprocess_image = lambda observations: torch.zeros(1, 3, 4, 4)
+        evaluator._normalize_joints = lambda joints: torch.zeros(1, 1)
+        evaluator._cached_prompt = "test"
+        evaluator._cached_context = (torch.zeros(1, 1, 1), torch.ones(1, 1))
+        evaluator.norm_low = np.array([-1.0], dtype=np.float32)
+        evaluator.norm_high = np.array([1.0], dtype=np.float32)
+        evaluator._qpos_delta_columns = []
+        evaluator._action_col_map = None
+        evaluator.qpos_delta_clip = 5
+        evaluator.use_relative_action = False
+        evaluator.use_6d_rotation = False
+        calls = []
+
+        def infer_joint(**kwargs):
+            calls.append(kwargs)
+            return {"action": torch.zeros(2, 1), "progress": torch.tensor([0.3, 0.7])}
+
+        evaluator.model = SimpleNamespace(infer_joint=infer_joint)
+        oracle = (0.2, 0.6)
+        prediction = evaluator.infer_real(
+            {}, {}, "test", oracle_progress=oracle, predict_progress_with_oracle_window=True)
+        self.assertIsNone(calls[-1]["progress_override"])
+        self.assertAlmostEqual(prediction["predicted_progress"], 0.7, places=6)
+        torch.testing.assert_close(evaluator._training_window_progress, torch.tensor([0.2, 0.6]))
+        evaluator.infer_real({}, {}, "test", oracle_progress=oracle)
+        torch.testing.assert_close(calls[-1]["progress_override"], torch.tensor([0.2, 0.6]))
+        with self.assertRaisesRegex(ValueError, "requires training_dtw"):
+            evaluator.infer_real({}, {}, "test", predict_progress_with_oracle_window=True)
+        evaluator.task_window_mode = "training_dtw_predicted_frames"
+        evaluator._task_aligned_progress = np.zeros(100)
+        evaluator._estimated_task_frame = 0
+        evaluator.task_window_min_advance = 1
+        first = evaluator.infer_real({}, {}, "test")
+        self.assertIsNone(calls[-1]["progress_override"])
+        self.assertEqual(evaluator.current_sampled_indices[3:5], [0, 24])
+        self.assertGreater(first["estimated_task_frame"], 0)
+        second = evaluator.infer_real({}, {}, "test")
+        self.assertEqual(evaluator.current_sampled_indices[3], first["estimated_task_frame"])
+        self.assertGreater(second["estimated_task_frame"], first["estimated_task_frame"])
+        self.assertEqual(second["estimated_task_progress"], 0.0)
+        with self.assertRaisesRegex(ValueError, "does not accept oracle_progress"):
+            evaluator.infer_real({}, {}, "test", oracle_progress=oracle)
+
+    def test_frame_advance_handles_plateau_reverse_and_video_end(self):
+        indices = [0, 0, 6, 12, 24]
+        self.assertEqual(advance_demo_frame(0, indices, [-1, 1], 100), 24)
+        self.assertEqual(advance_demo_frame(20, indices, [1, -1], 100), 21)
+        self.assertEqual(advance_demo_frame(99, indices, [-1, 1], 100), 99)
+        self.assertEqual(advance_demo_frame(20, indices, [1, -1], 100, 0), 20)
+        for args in [(0, [0, 2, 1], [0, 1], 100), (0, indices, [float("nan"), 1], 100),
+                     (0, indices, [0, 1], 100, -1), (100, indices, [0, 1], 100)]:
+            with self.assertRaises(ValueError):
+                advance_demo_frame(*args)
+
     def test_progress_helpers_map_local_predictions_and_advance_in_demo_space(self):
         task = np.linspace(0.0, 1.0, 101) ** 2
         pair = progress_pair_at_frame(task, task[20], 24)
@@ -120,6 +183,21 @@ class TrainingWindowTests(unittest.TestCase):
         evaluator._update_predicted_window_progress([-1.0, 0.6])
         evaluator.reset()
         self.assertIsNone(evaluator._estimated_task_progress)
+
+    def test_frame_state_initializes_and_resets_when_loading_task_video(self):
+        evaluator = self.evaluator()
+        evaluator.task_window_mode = "training_dtw_predicted_frames"
+        frames = [Image.fromarray(np.full((4, 4, 3), i, dtype=np.uint8)) for i in range(100)]
+        progress = np.concatenate([np.zeros(30), np.linspace(0.01, 1, 70)])
+        with self.assertRaisesRegex(ValueError, "require aligned_progress"):
+            evaluator.set_task_video_frames({"view": frames})
+        evaluator.set_task_video_frames({"view": frames}, aligned_progress=progress)
+        self.assertEqual(evaluator._estimated_task_frame, 0)
+        evaluator._estimated_task_frame = 30
+        evaluator.set_task_video_frames({"view": frames}, aligned_progress=progress)
+        self.assertEqual(evaluator._estimated_task_frame, 0)
+        evaluator.reset()
+        self.assertIsNone(evaluator._estimated_task_frame)
 
     def test_episode_progress_metadata_loader_accepts_dict_and_rejects_bad_data(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -162,6 +240,8 @@ class TrainingWindowTests(unittest.TestCase):
                 {"task_window_mode": "unknown"},
                 {"task_window_mode": "training_dtw", "remove_static_frames": True},
                 {"task_window_mode": "training_dtw_predicted", "remove_static_frames": True},
+                {"task_window_mode": "training_dtw_predicted_frames", "remove_static_frames": True},
+                {"task_window_mode": "training_dtw_predicted_frames", "task_window_min_advance": -1},
                 {"task_window_mode": "training_dtw", "use_task_video": False}]:
             with self.assertRaises(ValueError):
                 SelfGroundedPredictorEval(

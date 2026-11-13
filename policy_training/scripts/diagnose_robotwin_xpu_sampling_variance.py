@@ -255,6 +255,13 @@ def load_fixed_cases(path: Path, data_dir: Path, static_threshold: float) -> lis
     if not isinstance(fixed_cases, list) or not fixed_cases:
         raise ValueError(f"Fixed-case file must contain a non-empty 'cases' list: {path}")
     rows = []
+    episodes = {}
+
+    def episode_data(directory):
+        if directory not in episodes:
+            episodes[directory] = load_prepared_episode(directory)
+        return episodes[directory]
+
     for fixed_case in fixed_cases:
         task = fixed_case["task"]
         if task not in TRAIN_TASKS:
@@ -264,8 +271,8 @@ def load_fixed_cases(path: Path, data_dir: Path, static_threshold: float) -> lis
         demo_episode = int(fixed_case["demo_episode"])
         observed_dir = data_dir / "train" / task / f"episode{episode}"
         demo_dir = data_dir / "train" / task / f"episode{demo_episode}"
-        observed = load_prepared_episode(observed_dir)
-        demo = load_prepared_episode(demo_dir)
+        observed = episode_data(observed_dir)
+        demo = episode_data(demo_dir)
         qpos, _, progress = observed
         if frame < 0 or frame + 1 >= len(qpos):
             raise ValueError(f"Fixed frame {frame} is outside {observed_dir} ({len(qpos)} frames)")

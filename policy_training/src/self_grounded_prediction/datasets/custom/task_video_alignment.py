@@ -58,3 +58,20 @@ def map_window_progress(task_progress, video_indices, normalized_progress):
     local_indices = ((np.clip(prediction, -1.0, 1.0) + 1.0) * 0.5
                      * (len(indices) - 1)).astype(int)
     return [float(task[indices[index]]) for index in local_indices]
+
+
+def advance_demo_frame(current_frame, video_indices, normalized_progress, frame_count, min_advance=1):
+    indices = np.asarray(video_indices, dtype=int)
+    prediction = np.asarray(normalized_progress, dtype=float)
+    if (frame_count <= 0 or current_frame < 0 or current_frame >= frame_count
+            or min_advance < 0):
+        raise ValueError("Invalid current demo frame, frame count, or minimum advance")
+    if (indices.ndim != 1 or not len(indices) or np.any(indices < 0)
+            or np.any(indices >= frame_count) or np.any(np.diff(indices) < 0)):
+        raise ValueError("Window video indices must be valid and nondecreasing")
+    if prediction.shape != (2,) or not np.isfinite(prediction).all():
+        raise ValueError("Predicted local progress must contain two finite values")
+    local_indices = ((np.clip(prediction, -1.0, 1.0) + 1.0) * 0.5
+                     * (len(indices) - 1)).astype(int)
+    delta = max(min_advance, int(indices[local_indices[1]] - indices[local_indices[0]]))
+    return min(current_frame + delta, frame_count - 1)

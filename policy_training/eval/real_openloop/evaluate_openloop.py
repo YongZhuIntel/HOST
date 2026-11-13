@@ -441,13 +441,16 @@ def parse_args():
     p.add_argument("--task_video_static_threshold_ratio", type=float, default=0.5,
                     help="Task video static threshold = training threshold * this ratio")
     p.add_argument("--task_window_mode",
-                    choices=["centered_uniform", "training_dtw", "training_dtw_predicted"],
+                    choices=["centered_uniform", "training_dtw", "training_dtw_predicted",
+                             "training_dtw_predicted_frames"],
                     default="centered_uniform",
                     help="Task-video window construction; training_dtw_predicted tracks progress "
                          "from model outputs across closed-loop chunks")
     p.add_argument("--task_window_anchor", type=int, default=3)
     p.add_argument("--task_window_initial_progress", type=float, default=0.0,
                     help="Initial demo progress for training_dtw_predicted (default: episode start)")
+    p.add_argument("--task_window_min_advance", type=int, default=1,
+                    help="Minimum demo-frame advance per chunk in training_dtw_predicted_frames mode")
     p.add_argument("--seed", type=int, default=42)
     return p.parse_args()
 
@@ -492,6 +495,7 @@ def main():
         task_window_mode=args.task_window_mode,
         task_window_anchor=args.task_window_anchor,
         task_window_initial_progress=args.task_window_initial_progress,
+        task_window_min_advance=args.task_window_min_advance,
     )
 
     logger.info("Building evaluation dataset (remove_static_frames=%s)...", _remove_static)

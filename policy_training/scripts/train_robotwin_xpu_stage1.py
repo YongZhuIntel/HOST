@@ -27,6 +27,10 @@ from validate_robotwin_xpu import build_config, load_released_weights
 from self_grounded_prediction.datasets.custom.mydatasets import CustomCollator
 from self_grounded_prediction.models.wan22.lora import LORA_EXPERTS, BlockLoRA
 from self_grounded_prediction.trainer import Wan22Trainer
+from self_grounded_prediction.utils.stage1_checkpoint import (
+    file_sha256, load_trainable_checkpoint, save_trainable_checkpoint,
+    trainable_names, verify_frozen_base,
+)
 from self_grounded_prediction.utils.pytorch_utils import resolve_torch_device
 
 logger = logging.getLogger(__name__)
@@ -200,14 +204,18 @@ def build_optimizer(model, learning_rate: float, proprio_lr_scale: float, loras=
     return torch.optim.AdamW(groups, weight_decay=0.01, betas=(0.9, 0.95), foreach=False)
 
 
-def save_training_checkpoint(model, optimizer, config, step, sampler_state, output, loras=None):
+def save_training_checkpoint(model, optimizer, config, step, sampler_state, output, loras=None,
+                             base_metadata=None):
     output.mkdir()
     OmegaConf.save(config, output / "config.yaml")
     weights = output / "checkpoints" / "weights"
     weights.mkdir(parents=True)
     checkpoint = weights / f"step_{step:06d}.pt"
     temporary = checkpoint.with_suffix(".pt.tmp")
-    model.save_checkpoint(temporary, step=step)
+    if base_metadata is None:
+        model.save_checkpoint(temporary, step=step)
+    else:
+        save_trainable_checkpoint(model, temporary, step, *base_metadata)
     temporary.replace(checkpoint)
     for name, lora in (loras or {}).items():
         # Kept separate from the model weights; the evaluator attaches them from config.
@@ -322,9 +330,29 @@ def train(args):
         checkpoint = args.resume / "checkpoints" / "weights" / f"step_{completion['step']:06d}.pt"
     else:
         checkpoint = model_root / "released/HOST/model.pt"
-    load_released_weights(model, checkpoint)
-    initialize_qpos_encoder(model, args.qpos_encoder_init, resuming=args.resume is not None)
     Wan22Trainer._apply_stage_train_mode(model, 1)
+    if previous is not None and previous.get("stage1_trainable_checkpoint", False):
+        payload = load_trainable_checkpoint(model, checkpoint, expected_names=trainable_names(model))
+        if payload["step"] != completion["step"]:
+            raise ValueError("Trainable checkpoint step does not match complete.json")
+    else:
+        load_released_weights(model, checkpoint)
+    initialize_qpos_encoder(model, args.qpos_encoder_init, resuming=args.resume is not None)
+    base_metadata = None
+    if args.trainable_checkpoint:
+        if not args.resume or args.lora_rank or args.video_lora_rank:
+            raise ValueError("--trainable-checkpoint requires resume without LoRA")
+        base = model_root / "released/HOST/model.pt"
+        if previous.get("stage1_trainable_checkpoint", False):
+            if payload["base"] != str(base.resolve()):
+                raise ValueError("Resume checkpoint uses a different published base")
+            digest = payload["base_sha256"]
+        else:
+            digest = file_sha256(base)
+            verify_frozen_base(model, checkpoint, base)
+        base_metadata = (base, digest)
+        config.stage1_trainable_checkpoint = True
+        OmegaConf.save(config, args.output_dir / "config.yaml")
     loras = {}
     for name, attribute in LORA_EXPERTS.items():
         if config[name] is None:
@@ -389,6 +417,8 @@ def train(args):
             if previous_values.get(field, legacy_defaults.get(field)) != current_values[field]:
                 raise ValueError(f"Resume configuration mismatch: {field}")
         state = torch.load(args.resume / "training_state.pt", map_location="cpu", weights_only=False)
+        if previous.get("stage1_trainable_checkpoint", False) and state["step"] != completion["step"]:
+            raise ValueError("Training state step does not match complete.json")
         optimizer.load_state_dict(state["optimizer"])
         start_step = int(state["step"])
         order, cursor = state["sampler"]["order"], state["sampler"]["cursor"]
@@ -503,7 +533,7 @@ def train(args):
         if not args.probe and (should_save or step == args.max_steps):
             save_training_checkpoint(
                 model, optimizer, config, step, {"order": order, "cursor": cursor},
-                args.output_dir / f"step_{step}", loras,
+                args.output_dir / f"step_{step}", loras, base_metadata,
             )
     updated = not torch.equal(before, tracked.detach().cpu())
     if not updated:
@@ -554,6 +584,8 @@ def main():
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", type=Path, help="Local trusted Stage 1 step directory, including training_state.pt")
+    parser.add_argument("--trainable-checkpoint", action="store_true",
+                        help="Save Stage 1 trainable parameters relative to the verified released checkpoint")
     parser.add_argument("--fixed-samples", type=Path,
                         help="JSON case list to train only specified frames with fixed demonstrations")
     parser.add_argument("--video-progress-keys", choices=["legacy", "mask"],
