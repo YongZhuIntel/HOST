@@ -159,7 +159,9 @@ def convert_episode(archive, member: str, output: Path, source_fps: int, target_
     return sampled_qpos
 
 
-def build_data_config(root: Path, fps: int):
+def build_data_config(root: Path, fps: int, delta_norm: str):
+    if delta_norm not in ("rms", "max"):
+        raise ValueError(f"Unknown delta scale: {delta_norm}")
     template = OmegaConf.load(DATA_TEMPLATE)
     train = template.train
     train.data_path = str(root / "train" / f"{DATASET}_video_paths.json")
@@ -177,6 +179,11 @@ def build_data_config(root: Path, fps: int):
     train.task_text_drop_prob = 0.0
     train.pad_to_model_dims = True
     train.min_episode_seconds = 0.5
+    train.qpos_delta_keys = list(DELTA_KEYS)
+    train.qpos_delta_clip = 5.0 if delta_norm == "rms" else 1.0
+    if delta_norm == "rms":
+        train.sampling_interval_min_mult = 1.0
+        train.sampling_interval_max_mult = 1.0
     cfg = OmegaConf.create({"data": {"train": train}})
     val = OmegaConf.create(OmegaConf.to_container(train, resolve=True))
     val.data_path = str(root / "val" / f"{DATASET}_video_paths.json")
@@ -281,7 +288,7 @@ def prepare(args) -> None:
     write_json(root / "mappings" / f"{DATASET}_cam_mapping.json", {
         str(record["path"].parent): VIEWS for record in records
     })
-    OmegaConf.save(build_data_config(root, args.target_fps), root / "data_config.yaml")
+    OmegaConf.save(build_data_config(root, args.target_fps, args.delta_norm), root / "data_config.yaml")
     write_json(root / "preparation_manifest.json", {
         "status": "converted_with_dtw", "revision": REVISION, "dataset": DATASET,
         "train_tasks": list(TRAIN_TASKS), "held_out_tasks": ["click_bell"],

@@ -31,11 +31,13 @@ def main() -> None:
     parser.add_argument("--device", default="xpu:0")
     parser.add_argument("--text-device", default="xpu:1")
     parser.add_argument("--steps", type=int, default=20)
+    parser.add_argument("--progress-steps", type=int, default=None)
     parser.add_argument("--seeds", type=int, nargs="+", default=[0, 1])
     parser.add_argument("--min-advance", type=int, default=1)
     args = parser.parse_args()
-    if args.steps < 1 or len(args.seeds) < 2 or any(seed < 0 for seed in args.seeds):
-        parser.error("--steps must be positive and --seeds must contain at least two nonnegative values")
+    if (args.steps < 1 or (args.progress_steps is not None and args.progress_steps < 1)
+            or len(args.seeds) < 2 or any(seed < 0 for seed in args.seeds)):
+        parser.error("Step counts must be positive and --seeds must contain at least two nonnegative values")
     if len(set(args.seeds)) != len(args.seeds) or args.min_advance < 0:
         parser.error("--seeds must be unique and --min-advance must be nonnegative")
     if args.output_dir.exists():
@@ -59,9 +61,11 @@ def main() -> None:
         task_window_mode="training_dtw_predicted_frames", task_window_anchor=3,
         task_window_initial_progress=0.0, task_window_min_advance=args.min_advance,
     )
+    if args.progress_steps is not None:
+        evaluator.model.num_inference_steps_progress = args.progress_steps
     if (evaluator.frames != 2 or evaluator.max_action_len != 24
             or evaluator.task_max_frames[len(VIEWS)][1] != 6):
-        raise ValueError("This diagnostic requires the step_404 two-frame, 24-action, six-keyframe setup")
+        raise ValueError("This diagnostic requires a two-frame, 24-action, six-keyframe setup")
     args.output_dir.mkdir(parents=True, exist_ok=False)
     rows = []
     for sample_index, case in enumerate(cases):
@@ -111,6 +115,7 @@ def main() -> None:
     summary = {
         "checkpoint_dir": str(args.checkpoint_dir), "case_file": str(args.fixed_cases),
         "anchor": 3, "steps": args.steps, "seeds": args.seeds,
+        "progress_steps": evaluator.model.num_inference_steps_progress,
         "min_advance": args.min_advance, "initial_progress": 0.0,
         "paired_cases": len(rows),
         "predicted_target_arm_mae_rad": statistics.mean(
