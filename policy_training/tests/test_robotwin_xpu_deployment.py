@@ -28,13 +28,16 @@ from self_grounded_prediction.utils.stage1_checkpoint import (
 )
 from train_robotwin_xpu_stage1 import (
     build_optimizer,
+    build_resume_data_transition,
     dump_spike_case,
     initialize_qpos_encoder,
     resolve_action_sampling_shift_transition,
     resolve_feedback_policy,
+    resolve_resume_data_change,
 )
 from replay_robotwin_xpu_spike import LORA_GROUPS, lora_group, replay_attention_fp32
 from evaluate_robotwin_xpu_video import score_chunk
+from evaluate_robotwin_xpu_scheme_b import summarize_validation
 from prepare_robotwin_xpu_data import DELTA_KEYS, qpos_delta_norm_fields
 from action_utils import add_qpos_reference, denormalize_action, load_action_norm_bounds, qpos_delta_columns
 from self_grounded_prediction.datasets.custom.joint_action_mapping_norms import build_norm_vectors
@@ -383,6 +386,108 @@ class RobotwinDeploymentTests(unittest.TestCase):
             resolve_action_sampling_shift_transition(old, changed, 1.0),
             {"from": 5.0, "to": 1.0, "weight_shift_unchanged": 5.0},
         )
+
+    def test_resume_data_switch_is_explicit_and_limited_to_paths(self):
+        previous = {
+            "train": {
+                "data_path": "/old/train.json", "cam_mapping_dir": "/old/mappings",
+                "joint_action_mapping_dir": "/old/mappings", "frames": 2,
+            },
+            "val": {
+                "data_path": "/old/val.json", "cam_mapping_dir": "/old/mappings",
+                "joint_action_mapping_dir": "/old/mappings", "frames": 2,
+            },
+        }
+        current = {
+            "train": {
+                "data_path": "/new/train.json", "cam_mapping_dir": "/new/mappings",
+                "joint_action_mapping_dir": "/new/mappings", "frames": 2,
+            },
+            "val": {
+                "data_path": "/new/val.json", "cam_mapping_dir": "/new/mappings",
+                "joint_action_mapping_dir": "/new/mappings", "frames": 2,
+            },
+        }
+        with self.assertRaisesRegex(ValueError, "--allow-data-change"):
+            resolve_resume_data_change(previous, current, allow_data_change=False)
+        changed = resolve_resume_data_change(previous, current, allow_data_change=True)
+        self.assertEqual(set(changed), {
+            f"{split}.{field}"
+            for split in ("train", "val")
+            for field in ("data_path", "cam_mapping_dir", "joint_action_mapping_dir")
+        })
+        current["train"]["frames"] = 4
+        with self.assertRaisesRegex(ValueError, "incompatible fields.*train.frames"):
+            resolve_resume_data_change(previous, current, allow_data_change=True)
+
+    def test_resume_data_transition_records_config_and_mapping_fingerprints(self):
+        previous_root = self.root / "old_data"
+        current_root = self.root / "new_data"
+        previous, current = {}, {}
+        for root, values, label in (
+            (previous_root, previous, "old"), (current_root, current, "new"),
+        ):
+            mappings = root / "mappings"
+            mappings.mkdir(parents=True)
+            data_config = root / "data_config.yaml"
+            data_config.write_text(f"data: {label}\n")
+            (root / "data_validation_report.json").write_text(json.dumps({
+                "status": "passed",
+                "data_config_sha256": hashlib.sha256(data_config.read_bytes()).hexdigest(),
+            }))
+            (mappings / "camera.json").write_text(label)
+            (mappings / "joint_action.json").write_text(label)
+            values.update({
+                "train": {
+                    "data_path": str(root / "train.json"),
+                    "cam_mapping_dir": str(mappings),
+                    "joint_action_mapping_dir": str(mappings),
+                },
+                "val": {
+                    "data_path": str(root / "val.json"),
+                    "cam_mapping_dir": str(mappings),
+                    "joint_action_mapping_dir": str(mappings),
+                },
+            })
+        changed = resolve_resume_data_change(previous, current, allow_data_change=True)
+        transition = build_resume_data_transition(
+            previous, current, previous_root, current_root, changed, self.root / "step_10",
+        )
+        self.assertEqual(transition["kind"], "explicit_data_and_normalization_switch")
+        self.assertEqual(transition["sampler_state"], "reset_for_new_dataset")
+        self.assertNotEqual(
+            transition["from"]["mapping_sha256"]["train"]["joint_action"],
+            transition["to"]["mapping_sha256"]["train"]["joint_action"],
+        )
+        self.assertEqual(transition["to"]["data_dir"], str(current_root.resolve()))
+
+    def test_scheme_b_validation_summary_applies_all_gates(self):
+        rows = []
+        for index in range(20):
+            episode = f"episode{index}"
+            free_chunks, oracle_chunks, zero_chunks = [], [], []
+            for true_start, true_progress in ((0.2, 0.25), (0.7, 0.75)):
+                free_chunks.append({
+                    "true_start_progress": true_start,
+                    "estimated_start_progress": true_start + 0.05,
+                    "true_end_progress": true_progress,
+                    "estimated_end_progress": 0.05 + 0.9 * true_progress,
+                    "action_mae_arm_rad": 0.1,
+                    "hold_mae_arm_rad": 0.3,
+                })
+                oracle_chunks.append({"action_mae_arm_rad": 0.095})
+                zero_chunks.append({"action_mae_arm_rad": 0.2})
+            rows.append({
+                "seed": 0,
+                "free": {"episode": episode, "chunks": free_chunks},
+                "oracle": {"episode": episode, "chunks": oracle_chunks},
+                "zero_demo": {"episode": episode, "chunks": zero_chunks},
+            })
+        summary = summarize_validation(rows)
+        self.assertAlmostEqual(summary["progress_intercept"], 0.05)
+        self.assertAlmostEqual(summary["progress_slope"], 0.9)
+        self.assertAlmostEqual(summary["progress_start_mae"], 0.05)
+        self.assertTrue(summary["all_gates_passed"])
 
     def test_oracle_progress_maps_dtw_progress_to_window_positions(self):
         evaluator = SimpleNamespace(

@@ -35,6 +35,12 @@ from self_grounded_prediction.utils.pytorch_utils import resolve_torch_device
 
 logger = logging.getLogger(__name__)
 
+SWITCHABLE_RESUME_DATA_FIELDS = {
+    f"{split}.{field}"
+    for split in ("train", "val")
+    for field in ("data_path", "cam_mapping_dir", "joint_action_mapping_dir")
+}
+
 
 def load_fixed_sample_specs(path: Path, data_dir: Path) -> list[dict]:
     cases = json.loads(path.read_text())
@@ -165,6 +171,89 @@ def resolve_action_sampling_shift_transition(previous_scheduler, current_schedul
     }
 
 
+def _changed_config_paths(previous, current, prefix=""):
+    if isinstance(previous, dict) and isinstance(current, dict):
+        changes = []
+        for key in sorted(set(previous) | set(current)):
+            path = f"{prefix}.{key}" if prefix else key
+            if key not in previous or key not in current:
+                changes.append(path)
+            else:
+                changes.extend(_changed_config_paths(previous[key], current[key], path))
+        return changes
+    return [] if previous == current else [prefix]
+
+
+def resolve_resume_data_change(previous_data, current_data, *, allow_data_change: bool):
+    changed = _changed_config_paths(previous_data, current_data)
+    if not changed:
+        return None
+    unexpected = sorted(set(changed) - SWITCHABLE_RESUME_DATA_FIELDS)
+    if unexpected:
+        raise ValueError(
+            "Resume data change includes incompatible fields (only train/val data and mapping "
+            f"paths can switch): {', '.join(unexpected)}"
+        )
+    if not allow_data_change:
+        raise ValueError(
+            "Resume data paths/mappings differ; pass --allow-data-change to explicitly "
+            "accept the new dataset and normalization mappings"
+        )
+    return changed
+
+
+def _directory_sha256(path: Path) -> str:
+    if not path.is_dir():
+        raise FileNotFoundError(f"Data mapping directory not found: {path}")
+    files = sorted(item for item in path.rglob("*") if item.is_file())
+    if not files:
+        raise ValueError(f"Data mapping directory is empty: {path}")
+    digest = hashlib.sha256()
+    for item in files:
+        digest.update(item.relative_to(path).as_posix().encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(bytes.fromhex(file_sha256(item)))
+    return digest.hexdigest()
+
+
+def build_resume_data_transition(previous_data, current_data, previous_root: Path,
+                                 current_root: Path, changed_fields: list[str],
+                                 source_checkpoint: Path) -> dict:
+    def describe(data, root):
+        root = root.resolve()
+        data_config_sha256 = file_sha256(root / "data_config.yaml")
+        validation_report_path = root / "data_validation_report.json"
+        validation_report = json.loads(validation_report_path.read_text())
+        if (validation_report.get("status") != "passed"
+                or validation_report.get("data_config_sha256") != data_config_sha256):
+            raise ValueError(f"Dataset validation report does not match data config: {root}")
+        return {
+            "data_dir": str(root),
+            "train_data_path": data["train"]["data_path"],
+            "val_data_path": data["val"]["data_path"],
+            "data_config_sha256": data_config_sha256,
+            "validation_report_sha256": file_sha256(validation_report_path),
+            "mapping_sha256": {
+                split: {
+                    "camera": _directory_sha256(Path(values["cam_mapping_dir"])),
+                    "joint_action": _directory_sha256(
+                        Path(values["joint_action_mapping_dir"]),
+                    ),
+                }
+                for split, values in data.items()
+            },
+        }
+
+    return {
+        "kind": "explicit_data_and_normalization_switch",
+        "source_checkpoint": str(source_checkpoint.resolve()),
+        "changed_fields": sorted(changed_fields),
+        "sampler_state": "reset_for_new_dataset",
+        "from": describe(previous_data, previous_root),
+        "to": describe(current_data, current_root),
+    }
+
+
 def initialize_qpos_encoder(model, mode: str, *, resuming: bool) -> None:
     if mode not in ("released", "neutral", "random"):
         raise ValueError(f"Unknown qpos encoder initialization: {mode}")
@@ -265,6 +354,8 @@ def train(args):
         raise ValueError("max_action_loss must be finite and positive")
     if not np.isfinite(args.proprio_lr_scale) or args.proprio_lr_scale <= 0:
         raise ValueError("proprio_lr_scale must be finite and positive")
+    if args.allow_data_change and args.resume is None:
+        raise ValueError("--allow-data-change requires --resume")
     if (args.action_noise_sampling_shift is not None
             and (not np.isfinite(args.action_noise_sampling_shift)
                  or args.action_noise_sampling_shift <= 0)):
@@ -281,6 +372,13 @@ def train(args):
         raise RuntimeError("Raise this shell's file limit first: ulimit -n 65536")
     if args.output_dir.exists():
         raise FileExistsError(f"Use a new output directory: {args.output_dir}")
+    completion = None
+    if args.resume:
+        if not (args.resume / "complete.json").is_file():
+            raise ValueError(f"Incomplete checkpoint: {args.resume}")
+        if not (args.resume / "training_state.pt").is_file():
+            raise ValueError(f"Checkpoint has no resumable training state: {args.resume}")
+        completion = json.loads((args.resume / "complete.json").read_text())
     report_path = args.data_dir / "data_validation_report.json"
     data_report = json.loads(report_path.read_text())
     if data_report["status"] != "passed" or data_report["data_config_sha256"] != hashlib.sha256(
@@ -321,12 +419,68 @@ def train(args):
             sampling_shift_transition["from"], sampling_shift_transition["to"],
             sampling_shift_transition["weight_shift_unchanged"],
         )
+    data_transition_fields = None
+    if previous is not None:
+        previous_values = OmegaConf.to_container(previous, resolve=True)
+        current_values = OmegaConf.to_container(config, resolve=True)
+        previous_values["model"].setdefault("video_progress_keys", "legacy")
+        previous_values["model"]["action_scheduler"].setdefault(
+            "sampling_shift", previous_values["model"]["action_scheduler"]["train_shift"]
+        )
+        if feedback_transition:
+            previous_values["model"]["video_progress_keys"] = config.model.video_progress_keys
+        if sampling_shift_transition:
+            previous_values["model"]["action_scheduler"]["sampling_shift"] = (
+                config.model.action_scheduler.sampling_shift
+            )
+        for split, values in previous_values["data"].items():
+            if "qpos_delta_clip" in current_values["data"].get(split, {}):
+                values.setdefault("qpos_delta_clip", 1.0)
+            if args.fixed_samples and split == "train":
+                if "fixed_samples" not in values:
+                    values["fixed_samples"] = current_values["data"][split]["fixed_samples"]
+                    logger.warning("Explicit resume change: restricting training to %d fixed samples",
+                                   len(values["fixed_samples"]))
+                if values.get("task_video_random_offset", True) and not current_values["data"][split][
+                    "task_video_random_offset"
+                ]:
+                    values["task_video_random_offset"] = False
+                    logger.warning("Explicit resume change: disable random offsets for fixed demo windows")
+        data_transition_fields = resolve_resume_data_change(
+            previous_values["data"], current_values["data"],
+            allow_data_change=args.allow_data_change,
+        )
+        if data_transition_fields:
+            config.resume_data_transition = build_resume_data_transition(
+                previous_values["data"], current_values["data"],
+                Path(previous_values["data"]["train"]["data_path"]).parent.parent,
+                args.data_dir, data_transition_fields, args.resume,
+            )
+            logger.warning(
+                "Explicit resume data/normalization switch: %s -> %s; fingerprints saved in checkpoint",
+                config.resume_data_transition["from"]["data_dir"],
+                config.resume_data_transition["to"]["data_dir"],
+            )
+        elif previous.get("resume_data_transition") is not None:
+            config.resume_data_transition = OmegaConf.to_container(
+                previous.resume_data_transition, resolve=True,
+            )
+        legacy_defaults = {"action_mode": "absolute", "proprio_lr_scale": 1.0,
+                           "action_lora": None, "video_lora": None}
+        for field in (
+            "data", "model", "gradient_accumulation_steps", "learning_rate", "activation_offload",
+            "qpos_encoder_init", "max_action_loss", "action_mode", "proprio_lr_scale", "action_lora",
+            "video_lora",
+        ):
+            if field == "data" and data_transition_fields:
+                continue
+            if previous_values.get(field, legacy_defaults.get(field)) != current_values[field]:
+                raise ValueError(f"Resume configuration mismatch: {field}")
     args.output_dir.mkdir(parents=True)
     OmegaConf.save(config, args.output_dir / "config.yaml")
     dataset = instantiate(config.data.train)
     model = instantiate(config.model, device=str(device), model_dtype=torch.bfloat16)
     if args.resume:
-        completion = json.loads((args.resume / "complete.json").read_text())
         checkpoint = args.resume / "checkpoints" / "weights" / f"step_{completion['step']:06d}.pt"
     else:
         checkpoint = model_root / "released/HOST/model.pt"
@@ -378,54 +532,20 @@ def train(args):
     order, cursor, start_step = list(range(len(dataset))), 0, 0
     random.shuffle(order)
     if args.resume:
-        if not (args.resume / "complete.json").is_file():
-            raise ValueError(f"Incomplete checkpoint: {args.resume}")
-        previous_values = OmegaConf.to_container(previous, resolve=True)
-        current_values = OmegaConf.to_container(config, resolve=True)
-        previous_values["model"].setdefault("video_progress_keys", "legacy")
-        previous_values["model"]["action_scheduler"].setdefault(
-            "sampling_shift", previous_values["model"]["action_scheduler"]["train_shift"]
-        )
-        if feedback_transition:
-            previous_values["model"]["video_progress_keys"] = config.model.video_progress_keys
-        if sampling_shift_transition:
-            previous_values["model"]["action_scheduler"]["sampling_shift"] = (
-                config.model.action_scheduler.sampling_shift
-            )
-        for split, values in previous_values["data"].items():
-            # qpos_delta_clip was added later; older qpos-delta runs used 1.0.
-            if "qpos_delta_clip" in current_values["data"].get(split, {}):
-                values.setdefault("qpos_delta_clip", 1.0)
-            if args.fixed_samples and split == "train":
-                if "fixed_samples" not in values:
-                    values["fixed_samples"] = current_values["data"][split]["fixed_samples"]
-                    logger.warning("Explicit resume change: restricting training to %d fixed samples",
-                                   len(values["fixed_samples"]))
-                if values.get("task_video_random_offset", True) and not current_values["data"][split][
-                    "task_video_random_offset"
-                ]:
-                    values["task_video_random_offset"] = False
-                    logger.warning("Explicit resume change: disable random offsets for fixed demo windows")
-        # Runs saved before these options existed used their current defaults.
-        legacy_defaults = {"action_mode": "absolute", "proprio_lr_scale": 1.0,
-                           "action_lora": None, "video_lora": None}
-        for field in (
-            "data", "model", "gradient_accumulation_steps", "learning_rate", "activation_offload",
-            "qpos_encoder_init", "max_action_loss", "action_mode", "proprio_lr_scale", "action_lora",
-            "video_lora",
-        ):
-            if previous_values.get(field, legacy_defaults.get(field)) != current_values[field]:
-                raise ValueError(f"Resume configuration mismatch: {field}")
         state = torch.load(args.resume / "training_state.pt", map_location="cpu", weights_only=False)
         if previous.get("stage1_trainable_checkpoint", False) and state["step"] != completion["step"]:
             raise ValueError("Training state step does not match complete.json")
         optimizer.load_state_dict(state["optimizer"])
         start_step = int(state["step"])
-        order, cursor = state["sampler"]["order"], state["sampler"]["cursor"]
         torch.set_rng_state(state["torch_rng"])
         torch.xpu.set_rng_state(state["xpu_rng"], device)
         random.setstate(state["python_rng"])
         np.random.set_state(state["numpy_rng"])
+        if data_transition_fields:
+            order, cursor = list(range(len(dataset))), 0
+            random.shuffle(order)
+        else:
+            order, cursor = state["sampler"]["order"], state["sampler"]["cursor"]
         del state
     if start_step >= args.max_steps:
         raise ValueError("max_steps must exceed the resumed step")
@@ -553,6 +673,10 @@ def train(args):
         "steps": args.max_steps - start_step, "trainable_parameters": trainable,
         "action_head_updated": updated, "seconds": time.monotonic() - start,
         "convergence": "not_evaluated",
+        "resume_data_transition": OmegaConf.to_container(
+            config.get("resume_data_transition"), resolve=True,
+        ) if config.get("resume_data_transition") is not None else None,
+        "resume_sampler_reset_for_data_change": bool(data_transition_fields),
         "qpos_encoder_init": args.qpos_encoder_init, "qpos_encoder_updated": proprio_updated,
         "action_mode": args.action_mode, "proprio_lr_scale": args.proprio_lr_scale,
         "video_progress_keys": config.model.video_progress_keys,
@@ -584,6 +708,9 @@ def main():
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", type=Path, help="Local trusted Stage 1 step directory, including training_state.pt")
+    parser.add_argument("--allow-data-change", action="store_true",
+                        help="Allow only train/val data and mapping path changes when resuming; "
+                             "the transition fingerprints are saved in the new checkpoint")
     parser.add_argument("--trainable-checkpoint", action="store_true",
                         help="Save Stage 1 trainable parameters relative to the verified released checkpoint")
     parser.add_argument("--fixed-samples", type=Path,
