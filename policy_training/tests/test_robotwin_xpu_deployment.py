@@ -38,6 +38,7 @@ from train_robotwin_xpu_stage1 import (
 from replay_robotwin_xpu_spike import LORA_GROUPS, lora_group, replay_attention_fp32
 from evaluate_robotwin_xpu_video import score_chunk
 from evaluate_robotwin_xpu_scheme_b import summarize_validation
+from robotwin_motion_diagnostics import action_diagnostic
 from prepare_robotwin_xpu_data import DELTA_KEYS, qpos_delta_norm_fields
 from action_utils import add_qpos_reference, denormalize_action, load_action_norm_bounds, qpos_delta_columns
 from self_grounded_prediction.datasets.custom.joint_action_mapping_norms import build_norm_vectors
@@ -466,17 +467,27 @@ class RobotwinDeploymentTests(unittest.TestCase):
         for index in range(20):
             episode = f"episode{index}"
             free_chunks, oracle_chunks, zero_chunks = [], [], []
-            for true_start, true_progress in ((0.2, 0.25), (0.7, 0.75)):
+            for true_start, true_progress, expert_offset in ((0.2, 0.25, 0.0), (0.7, 0.75, 0.3)):
+                qpos = np.zeros((50, 14))
+                qpos[1:] = expert_offset
+                prediction = np.full((24, 14), 0.01 if expert_offset == 0 else 0.2)
+                action_metrics = action_diagnostic(prediction, qpos, 0)
                 free_chunks.append({
+                    **action_metrics,
                     "true_start_progress": true_start,
                     "estimated_start_progress": true_start + 0.05,
                     "true_end_progress": true_progress,
                     "estimated_end_progress": 0.05 + 0.9 * true_progress,
-                    "action_mae_arm_rad": 0.1,
-                    "hold_mae_arm_rad": 0.3,
+                    "action_mae_arm_rad": action_metrics["mae_model"],
+                    "hold_mae_arm_rad": action_metrics["mae_hold"],
                 })
-                oracle_chunks.append({"action_mae_arm_rad": 0.095})
-                zero_chunks.append({"action_mae_arm_rad": 0.2})
+                oracle_prediction = qpos[1:25] + 0.95 * (prediction - qpos[1:25])
+                oracle_metrics = action_diagnostic(oracle_prediction, qpos, 0)
+                zero_metrics = action_diagnostic(np.full((24, 14), -0.1), qpos, 0)
+                oracle_chunks.append({
+                    **oracle_metrics, "action_mae_arm_rad": oracle_metrics["mae_model"]})
+                zero_chunks.append({
+                    **zero_metrics, "action_mae_arm_rad": zero_metrics["mae_model"]})
             rows.append({
                 "seed": 0,
                 "free": {"episode": episode, "chunks": free_chunks},

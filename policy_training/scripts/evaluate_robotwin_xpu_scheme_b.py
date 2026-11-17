@@ -18,6 +18,7 @@ import numpy as np
 from diagnose_robotwin_xpu_sampling_confirmation import score, target_pair
 from evaluate_robotwin_xpu_openloop import joints_dict, load_prepared_episode
 from prepare_robotwin_xpu_data import DATASET, VIEWS, write_json
+from robotwin_motion_diagnostics import action_diagnostic, summarize_motion
 
 logger = logging.getLogger(__name__)
 INFERENCE_STEPS = 1
@@ -77,6 +78,7 @@ def _predict_episode(evaluator, episode_data, demo_data, instruction: str, *, se
         metrics = score(prediction["action_raw"], raw, qpos[frame])
         clipped_metrics = score(prediction["action_raw"], clipped, qpos[frame])
         row = {
+            **action_diagnostic(prediction["action_raw"], qpos, frame),
             "frame": frame,
             "true_start_progress": float(progress[frame]),
             "true_end_progress": float(progress[end]),
@@ -141,8 +143,10 @@ def summarize_validation(rows: list[dict]) -> dict:
         for name in sorted(free_by_episode)
     ]
     demo_delta_ci = _bootstrap_mean_interval(demo_deltas)
+    motion = summarize_motion(progress_rows)
     gates = {
-        "action_beats_hold": free_mae < hold_mae,
+        "large_motion_ratio_at_most_0_5": motion["large"]["final_pass"] is True,
+        "static_offset_at_most_0_025": motion["static"]["final_pass"] is True,
         "zero_demo_increases_error": demo_delta_ci[0] > 0,
         "progress_start_mae_below_0_2": progress_start_mae < PROGRESS_INTERCEPT_LIMIT,
         "progress_slope_above_0_8": float(slope) > PROGRESS_SLOPE_MINIMUM,
@@ -162,6 +166,12 @@ def summarize_validation(rows: list[dict]) -> dict:
         "progress_intercept_abs": abs(float(intercept)),
         "progress_start_mae": progress_start_mae,
         "progress_slope": float(slope),
+        "motion_groups": motion,
+        "motion_groups_by_mode": {
+            mode: summarize_motion([chunk for row in rows for chunk in row[mode]["chunks"]])
+            for mode in ("free", "oracle", "zero_demo")
+        },
+        "action_beats_hold_overall_reference_only": free_mae < hold_mae,
         "gates": gates,
         "all_gates_passed": all(gates.values()),
     }
