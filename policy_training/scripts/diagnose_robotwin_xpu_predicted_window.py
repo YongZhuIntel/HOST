@@ -15,7 +15,7 @@ _ensure_project_src.ensure()
 
 import numpy as np
 
-from diagnose_robotwin_xpu_sampling_confirmation import score, target_pair
+from diagnose_robotwin_xpu_sampling_confirmation import normalization_bounds, score, target_pair
 from diagnose_robotwin_xpu_sampling_variance import load_fixed_cases
 from evaluate_robotwin_xpu_openloop import joints_dict
 from prepare_robotwin_xpu_data import DATASET, VIEWS, write_json
@@ -118,8 +118,8 @@ def main() -> None:
                 }
                 if frame == case["frame"]:
                     raw_target, clipped_target = target_pair(
-                        qpos, frame, evaluator.max_action_len, evaluator.norm_low,
-                        evaluator.norm_high, evaluator._qpos_delta_columns,
+                        qpos, frame, evaluator.max_action_len,
+                        *normalization_bounds(evaluator), evaluator._qpos_delta_columns,
                         evaluator.qpos_delta_clip,
                     )
                     row["raw_qpos"] = score(

@@ -15,7 +15,7 @@ _ensure_project_src.ensure()
 
 import numpy as np
 
-from diagnose_robotwin_xpu_sampling_confirmation import score, target_pair
+from diagnose_robotwin_xpu_sampling_confirmation import normalization_bounds, score, target_pair
 from evaluate_robotwin_xpu_openloop import joints_dict, load_prepared_episode
 from prepare_robotwin_xpu_data import DATASET, VIEWS, write_json
 from robotwin_motion_diagnostics import action_diagnostic, summarize_motion
@@ -72,7 +72,7 @@ def _predict_episode(evaluator, episode_data, demo_data, instruction: str, *, se
         )
         raw, clipped = target_pair(
             qpos, frame, evaluator.max_action_len,
-            evaluator.norm_low, evaluator.norm_high,
+            *normalization_bounds(evaluator),
             evaluator._qpos_delta_columns, evaluator.qpos_delta_clip,
         )
         metrics = score(prediction["action_raw"], raw, qpos[frame])

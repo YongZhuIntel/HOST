@@ -80,6 +80,15 @@ class ProgressSpecialDiagnosticTests(unittest.TestCase):
         self.assertEqual(train.sampling_interval_min_mult, 0.5)
         self.assertEqual(train.sampling_interval_max_mult, 2.0)
 
+    def test_per_horizon_rms_config_is_explicit_and_fixed_span(self):
+        config = build_data_config(Path("/tmp/robotwin-horizon-test"), 24, "per_horizon_rms")
+        train = config.data.train
+        self.assertEqual(train.qpos_delta_norm_mode, "per_horizon_rms")
+        self.assertEqual(train.qpos_delta_clip, 5.0)
+        self.assertEqual(train.sampling_interval_min_mult, 1.0)
+        self.assertEqual(train.sampling_interval_max_mult, 1.0)
+        self.assertEqual(config.data.val.qpos_delta_norm_mode, "per_horizon_rms")
+
 
 if __name__ == "__main__":
     unittest.main()

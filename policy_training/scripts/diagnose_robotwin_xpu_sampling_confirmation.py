@@ -33,11 +33,23 @@ def action_bounds(width: int, delta_columns: list, clip: float) -> np.ndarray:
     return bounds
 
 
+def normalization_bounds(evaluator) -> tuple[np.ndarray, np.ndarray]:
+    low_by_horizon = getattr(evaluator, "norm_low_by_horizon", None)
+    if low_by_horizon is not None:
+        return low_by_horizon, evaluator.norm_high_by_horizon
+    return evaluator.norm_low, evaluator.norm_high
+
+
 def target_pair(qpos: np.ndarray, frame: int, horizon: int, low: np.ndarray,
                 high: np.ndarray, delta_columns: list, clip: float) -> tuple[np.ndarray, np.ndarray]:
     if frame < 0 or frame + 1 >= len(qpos) or horizon <= 0:
         raise ValueError("Invalid target frame or horizon")
-    if not np.isfinite(qpos).all() or not np.all(high > low):
+    low, high = np.asarray(low), np.asarray(high)
+    if low.ndim == 2:
+        if low.shape[0] < horizon or high.shape != low.shape:
+            raise ValueError("Per-horizon normalization bounds do not cover the action horizon")
+        low, high = low[:horizon], high[:horizon]
+    if not np.isfinite(qpos).all() or not np.isfinite(low).all() or not np.all(high > low):
         raise ValueError("Non-finite qpos or invalid normalization bounds")
     indices = np.minimum(np.arange(frame + 1, frame + 1 + horizon), len(qpos) - 1)
     raw = qpos[indices].copy()
@@ -45,7 +57,9 @@ def target_pair(qpos: np.ndarray, frame: int, horizon: int, low: np.ndarray,
     for start, dim in delta_columns:
         offsets[:, start:start + dim] -= qpos[frame, start:start + dim]
     normalized = 2.0 * (offsets - low) / (high - low) - 1.0
-    bounds = action_bounds(len(low), delta_columns, clip)
+    bounds = action_bounds(raw.shape[1], delta_columns, clip)
+    if low.ndim == 2:
+        bounds = np.broadcast_to(bounds, low.shape)
     clipped = 0.5 * (np.clip(normalized, -bounds, bounds) + 1.0) * (high - low) + low
     for start, dim in delta_columns:
         clipped[:, start:start + dim] += qpos[frame, start:start + dim]

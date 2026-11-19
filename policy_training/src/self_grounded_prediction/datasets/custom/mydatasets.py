@@ -25,6 +25,7 @@ from .task_video_alignment import aligned_keyframes
 # Import normalization constants for x2robot action data
 from .constant import DATA_WARNING_FLAGS
 from .joint_action_mapping_norms import (
+    build_horizon_norm_bounds,
     build_joint_norm_vectors,
     build_norm_vectors,
     load_joint_action_mapping_cache,
@@ -343,8 +344,13 @@ class CustomDataset(Dataset):
         # Opt-in joint-space actions: these keys become offsets from the qpos at the
         # observation frame, so a zero prediction holds the current pose.
         self.qpos_delta_keys = list(getattr(args, "qpos_delta_keys", None) or [])
+        self.qpos_delta_norm_mode = getattr(args, "qpos_delta_norm_mode", "shared")
         if self.qpos_delta_keys and self.use_relative_action:
             raise ValueError("qpos_delta_keys and use_relative_action are mutually exclusive")
+        if self.qpos_delta_norm_mode not in ("shared", "per_horizon_rms"):
+            raise ValueError(f"Unknown qpos_delta_norm_mode: {self.qpos_delta_norm_mode}")
+        if self.qpos_delta_norm_mode == "per_horizon_rms" and not self.qpos_delta_keys:
+            raise ValueError("per_horizon_rms requires qpos_delta_keys")
         # Normalised qpos offsets are clipped to +-qpos_delta_clip (1.0 for max-scaled norms;
         # RMS-scaled norms put large motions beyond 1).
         self.qpos_delta_clip = float(getattr(args, "qpos_delta_clip", 1.0) or 1.0)
@@ -1623,6 +1629,7 @@ class CustomDataset(Dataset):
                 'action_keys':  active_action_keys,
                 'joint_keys':   active_joint_keys if joint_keys else [],
                 'nmd':          nmd,
+                'qpos_delta_horizon_rms': entry.get('qpos_delta_horizon_rms', {}),
             }
 
         except Exception as e:
@@ -1798,10 +1805,20 @@ class CustomDataset(Dataset):
             start, dim = ep_raw['col_map'][key]
             chunk[:, start:start + dim] -= reference[start:start + dim]
             bound[start:start + dim] = self.qpos_delta_clip
-        nm, nd = self._build_norm_vectors(
-            ep_raw['action_keys'], ep_raw['nmd'], qpos_delta_keys=self.qpos_delta_keys,
-        )
-        return np.clip(2.0 * (chunk - nm) / nd - 1.0, -bound, bound)
+        if getattr(self, "qpos_delta_norm_mode", "shared") == "per_horizon_rms":
+            low, high = build_horizon_norm_bounds(
+                ep_raw['action_keys'],
+                ep_raw['nmd'],
+                ep_raw['qpos_delta_horizon_rms'],
+                horizon=len(chunk),
+                qpos_delta_keys=self.qpos_delta_keys,
+            )
+        else:
+            nm, nd = self._build_norm_vectors(
+                ep_raw['action_keys'], ep_raw['nmd'], qpos_delta_keys=self.qpos_delta_keys,
+            )
+            low, high = nm, nm + nd
+        return np.clip(2.0 * (chunk - low) / (high - low) - 1.0, -bound, bound)
 
     @staticmethod
     def _assemble_raw_actions(entries, action_keys, use_6d_rotation):

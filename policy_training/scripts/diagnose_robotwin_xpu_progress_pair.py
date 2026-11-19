@@ -12,7 +12,7 @@ import _ensure_project_src
 
 _ensure_project_src.ensure()
 
-from diagnose_robotwin_xpu_sampling_confirmation import score, target_pair
+from diagnose_robotwin_xpu_sampling_confirmation import normalization_bounds, score, target_pair
 from diagnose_robotwin_xpu_sampling_variance import load_fixed_cases
 from evaluate_robotwin_xpu_openloop import joints_dict
 from prepare_robotwin_xpu_data import DATASET, VIEWS, write_json
@@ -97,8 +97,9 @@ def main() -> None:
                         item["progress_abs_error"] = abs(prediction["estimated_task_progress"] - oracle[1])
                     if frame == case["frame"]:
                         raw, clipped = target_pair(
-                            qpos, frame, evaluator.max_action_len, evaluator.norm_low,
-                            evaluator.norm_high, evaluator._qpos_delta_columns, evaluator.qpos_delta_clip)
+                            qpos, frame, evaluator.max_action_len,
+                            *normalization_bounds(evaluator), evaluator._qpos_delta_columns,
+                            evaluator.qpos_delta_clip)
                         item["raw_qpos"] = score(prediction["action_raw"], raw, qpos[frame])
                         item["clip_aware"] = score(prediction["action_raw"], clipped, qpos[frame])
                     path.append(item)

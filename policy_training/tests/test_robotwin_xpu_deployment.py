@@ -38,10 +38,22 @@ from train_robotwin_xpu_stage1 import (
 from replay_robotwin_xpu_spike import LORA_GROUPS, lora_group, replay_attention_fp32
 from evaluate_robotwin_xpu_video import score_chunk
 from evaluate_robotwin_xpu_scheme_b import summarize_validation
+from diagnose_robotwin_xpu_sampling_confirmation import target_pair
 from robotwin_motion_diagnostics import action_diagnostic
-from prepare_robotwin_xpu_data import DELTA_KEYS, qpos_delta_norm_fields
-from action_utils import add_qpos_reference, denormalize_action, load_action_norm_bounds, qpos_delta_columns
-from self_grounded_prediction.datasets.custom.joint_action_mapping_norms import build_norm_vectors
+from prepare_robotwin_xpu_data import (
+    DELTA_KEYS, qpos_delta_horizon_rms_fields, qpos_delta_norm_fields,
+)
+from action_utils import (
+    add_qpos_reference,
+    denormalize_action,
+    load_action_norm_bounds,
+    load_action_norm_bounds_by_horizon,
+    qpos_delta_columns,
+)
+from self_grounded_prediction.datasets.custom.joint_action_mapping_norms import (
+    build_horizon_norm_bounds,
+    build_norm_vectors,
+)
 from self_grounded_prediction.datasets.custom.mydatasets import CustomDataset
 from self_grounded_prediction.models.wan22.lora import LORA_EXPERTS, BlockLoRA, DEFAULT_TARGETS
 from self_grounded_prediction.models.wan22.wan_video_dit import CrossAttention, DiTBlock
@@ -402,11 +414,13 @@ class RobotwinDeploymentTests(unittest.TestCase):
         current = {
             "train": {
                 "data_path": "/new/train.json", "cam_mapping_dir": "/new/mappings",
-                "joint_action_mapping_dir": "/new/mappings", "frames": 2,
+                "joint_action_mapping_dir": "/new/mappings", "qpos_delta_norm_mode": "per_horizon_rms",
+                "frames": 2,
             },
             "val": {
                 "data_path": "/new/val.json", "cam_mapping_dir": "/new/mappings",
-                "joint_action_mapping_dir": "/new/mappings", "frames": 2,
+                "joint_action_mapping_dir": "/new/mappings", "qpos_delta_norm_mode": "per_horizon_rms",
+                "frames": 2,
             },
         }
         with self.assertRaisesRegex(ValueError, "--allow-data-change"):
@@ -416,7 +430,7 @@ class RobotwinDeploymentTests(unittest.TestCase):
             f"{split}.{field}"
             for split in ("train", "val")
             for field in ("data_path", "cam_mapping_dir", "joint_action_mapping_dir")
-        })
+        } | {f"{split}.qpos_delta_norm_mode" for split in ("train", "val")})
         current["train"]["frames"] = 4
         with self.assertRaisesRegex(ValueError, "incompatible fields.*train.frames"):
             resolve_resume_data_change(previous, current, allow_data_change=True)
@@ -644,6 +658,57 @@ class RobotwinDeploymentTests(unittest.TestCase):
         np.testing.assert_allclose(np.sqrt(np.mean((offsets / rms) ** 2)), 1.0)
         with self.assertRaisesRegex(ValueError, "Unknown delta scale"):
             qpos_delta_norm_fields([qpos], max_offset=2, scale="std")
+
+    def test_per_horizon_rms_normalization_round_trips_dataset_targets(self):
+        qpos = np.zeros((5, 14), dtype=np.float64)
+        qpos[:, 0] = np.arange(5) * 0.1
+        qpos[:, 7] = np.arange(5) * -0.2
+        horizon_rms = qpos_delta_horizon_rms_fields([qpos], horizon=3)
+        np.testing.assert_allclose(np.asarray(horizon_rms["left_arm"])[:, 0], [0.1, 0.2, 0.3])
+        np.testing.assert_allclose(np.asarray(horizon_rms["right_arm"])[:, 0], [0.2, 0.4, 0.6])
+
+        nmd = self._delta_mapping()
+        entry = {
+            "action_keys": self.keys,
+            "joint_keys": self.keys,
+            "norm_min_delta": nmd,
+            "qpos_delta_horizon_rms": horizon_rms,
+        }
+        (self.root / "robotwin_joint_action_mapping.json").write_text(
+            json.dumps({"episode": entry})
+        )
+        low, high = load_action_norm_bounds_by_horizon(
+            "robotwin", str(self.root), horizon=3, qpos_delta_keys=DELTA_KEYS,
+        )
+        expected_low, expected_high = build_horizon_norm_bounds(
+            self.keys, nmd, horizon_rms, horizon=3, qpos_delta_keys=DELTA_KEYS,
+        )
+        np.testing.assert_allclose(low, expected_low)
+        np.testing.assert_allclose(high, expected_high)
+        raw_target, clipped_target = target_pair(
+            qpos.astype(np.float32), 0, 3, low, high, [(0, 6), (7, 6)], 5.0,
+        )
+        np.testing.assert_allclose(clipped_target, raw_target, atol=1e-6)
+        reference = qpos[0].astype(np.float32)
+        chunk = qpos[1:4].astype(np.float32)
+        dataset = SimpleNamespace(
+            qpos_delta_keys=DELTA_KEYS, qpos_delta_clip=5.0,
+            qpos_delta_norm_mode="per_horizon_rms",
+            _build_norm_vectors=lambda *args, **kwargs: CustomDataset._build_norm_vectors(None, *args, **kwargs),
+        )
+        col_map = {"left_arm": (0, 6), "left_gripper": (6, 1),
+                   "right_arm": (7, 6), "right_gripper": (13, 1)}
+        ep_raw = {
+            "action_keys": self.keys, "joint_keys": self.keys, "col_map": col_map,
+            "nmd": nmd, "qpos_delta_horizon_rms": horizon_rms,
+        }
+        normalized = CustomDataset._normalize_qpos_delta_actions(dataset, chunk, reference, ep_raw)
+        np.testing.assert_allclose(normalized[:, 0], 1.0, atol=1e-6)
+        np.testing.assert_allclose(normalized[:, 7], -1.0, atol=1e-6)
+        decoded = add_qpos_reference(
+            denormalize_action(normalized, low, high), reference, [(0, 6), (7, 6)],
+        )
+        np.testing.assert_allclose(decoded, chunk, atol=1e-5)
 
     def test_qpos_delta_clip_widens_only_offset_columns(self):
         nmd = self._delta_mapping()

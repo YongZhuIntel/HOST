@@ -20,7 +20,9 @@ import numpy as np
 import torch
 
 from compare_robotwin_xpu_train_infer import tensor_diff
-from diagnose_robotwin_xpu_sampling_confirmation import run_prediction, score, target_pair
+from diagnose_robotwin_xpu_sampling_confirmation import (
+    normalization_bounds, run_prediction, score, target_pair,
+)
 from diagnose_robotwin_xpu_sampling_variance import load_fixed_cases
 from prepare_robotwin_xpu_data import DATASET, VIEWS, write_json
 from self_grounded_prediction.datasets.custom.mydatasets import CustomCollator
@@ -155,8 +157,9 @@ def main() -> None:
         case = cases[index]
         qpos, _, _ = case["observed"]
         raw, clipped = target_pair(
-            qpos, case["frame"], evaluator.max_action_len, evaluator.norm_low,
-            evaluator.norm_high, evaluator._qpos_delta_columns, evaluator.qpos_delta_clip)
+            qpos, case["frame"], evaluator.max_action_len,
+            *normalization_bounds(evaluator), evaluator._qpos_delta_columns,
+            evaluator.qpos_delta_clip)
         for setting, steps, shift in SETTINGS:
             for seed in args.seeds:
                 predictions = {}

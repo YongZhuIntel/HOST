@@ -95,6 +95,30 @@ def qpos_delta_norm_fields(episodes, max_offset: int, scale: str = "rms", min_ra
     return fields
 
 
+def qpos_delta_horizon_rms_fields(episodes, horizon: int, min_range: float = 1e-3) -> dict:
+    """Per-joint RMS scales of q[t+k] - q[t], independently for each horizon k."""
+    if horizon <= 0 or min_range <= 0 or not np.isfinite(min_range):
+        raise ValueError("horizon and min_range must be positive and finite")
+    squares = np.zeros((horizon, sum(WIDTHS)), dtype=np.float64)
+    counts = np.zeros(horizon, dtype=np.int64)
+    for qpos in episodes:
+        if qpos.ndim != 2 or qpos.shape[1] != sum(WIDTHS) or not np.isfinite(qpos).all():
+            raise ValueError(f"Expected finite qpos with shape [T, {sum(WIDTHS)}]")
+        for offset in range(1, min(horizon, len(qpos) - 1) + 1):
+            deltas = qpos[offset:] - qpos[:-offset]
+            squares[offset - 1] += np.square(deltas).sum(axis=0)
+            counts[offset - 1] += len(deltas)
+    if np.any(counts == 0):
+        raise ValueError("Training episodes do not cover every requested horizon")
+    measured = np.maximum(np.sqrt(squares / counts[:, None]), min_range)
+    fields, start = {}, 0
+    for key, width in zip(KEYS, WIDTHS):
+        if key in DELTA_KEYS:
+            fields[key] = measured[:, start:start + width].tolist()
+        start += width
+    return fields
+
+
 def resample_indices(count: int, source_fps: int, target_fps: int) -> np.ndarray:
     if count < 2 or not 1 <= target_fps <= source_fps:
         raise ValueError("Need at least two frames and 1 <= target_fps <= source_fps")
@@ -160,7 +184,7 @@ def convert_episode(archive, member: str, output: Path, source_fps: int, target_
 
 
 def build_data_config(root: Path, fps: int, delta_norm: str):
-    if delta_norm not in ("rms", "max"):
+    if delta_norm not in ("rms", "max", "per_horizon_rms"):
         raise ValueError(f"Unknown delta scale: {delta_norm}")
     template = OmegaConf.load(DATA_TEMPLATE)
     train = template.train
@@ -180,8 +204,9 @@ def build_data_config(root: Path, fps: int, delta_norm: str):
     train.pad_to_model_dims = True
     train.min_episode_seconds = 0.5
     train.qpos_delta_keys = list(DELTA_KEYS)
-    train.qpos_delta_clip = 5.0 if delta_norm == "rms" else 1.0
-    if delta_norm == "rms":
+    train.qpos_delta_norm_mode = "per_horizon_rms" if delta_norm == "per_horizon_rms" else "shared"
+    train.qpos_delta_clip = 5.0 if delta_norm in ("rms", "per_horizon_rms") else 1.0
+    if delta_norm in ("rms", "per_horizon_rms"):
         train.sampling_interval_min_mult = 1.0
         train.sampling_interval_max_mult = 1.0
     cfg = OmegaConf.create({"data": {"train": train}})
@@ -249,13 +274,17 @@ def prepare(args) -> None:
         offset += width
     # "max" covers chunks up to action_frames * sampling_interval_max_mult frames (random spans);
     # "rms" is meant for fixed 24-frame spans (train with --fixed-chunk-span).
-    max_offset = args.target_fps if args.delta_norm == "rms" else int(
+    max_offset = args.target_fps if args.delta_norm in ("rms", "per_horizon_rms") else int(
         args.target_fps * float(OmegaConf.load(DATA_TEMPLATE).train.sampling_interval_max_mult)
     )
-    norm_fields.update(qpos_delta_norm_fields(training, max_offset, args.delta_norm))
-    write_json(root / "mappings" / f"{DATASET}_joint_action_mapping.json", {
-        str(root): {"joint_keys": KEYS, "action_keys": KEYS, "norm_min_delta": norm_fields},
-    })
+    shared_scale = "rms" if args.delta_norm == "per_horizon_rms" else args.delta_norm
+    norm_fields.update(qpos_delta_norm_fields(training, max_offset, shared_scale))
+    mapping_entry = {"joint_keys": KEYS, "action_keys": KEYS, "norm_min_delta": norm_fields}
+    if args.delta_norm == "per_horizon_rms":
+        mapping_entry["qpos_delta_horizon_rms"] = qpos_delta_horizon_rms_fields(
+            training, max_offset,
+        )
+    write_json(root / "mappings" / f"{DATASET}_joint_action_mapping.json", {str(root): mapping_entry})
     references = {}
     for task, episodes in task_records.items():
         train_episodes = [record for record in episodes if record["split"] == "train"]
@@ -310,8 +339,8 @@ def main() -> None:
     parser.add_argument("--source-fps", type=int, default=30)
     parser.add_argument("--target-fps", type=int, choices=[24], default=24)
     parser.add_argument("--limit-episodes", type=int, help="Per-task limit for smoke validation (4..50)")
-    parser.add_argument("--delta-norm", choices=["rms", "max"], default="rms",
-                        help="Arm qpos-offset normalisation scale (see qpos_delta_norm_fields)")
+    parser.add_argument("--delta-norm", choices=["rms", "max", "per_horizon_rms"], default="rms",
+                        help="Arm qpos-offset scale: shared RMS/max or separate RMS for each horizon step")
     args = parser.parse_args()
     start = time.monotonic()
     prepare(args)

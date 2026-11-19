@@ -21,8 +21,10 @@ __all__ = [
     "get_default_mapping_entry",
     "parse_field_norms",
     "build_norm_vectors",
+    "build_horizon_norm_bounds",
     "build_joint_norm_vectors",
     "load_action_norm_bounds",
+    "load_action_norm_bounds_by_horizon",
     "load_joint_norm_min_delta",
 ]
 
@@ -156,6 +158,46 @@ def build_norm_vectors(
     return np.array(nm_list, dtype=np.float32), np.array(nd_list, dtype=np.float32)
 
 
+def build_horizon_norm_bounds(
+    action_keys,
+    nmd,
+    horizon_rms,
+    *,
+    horizon: int,
+    qpos_delta_keys=(),
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Build [H, D] action bounds, replacing qpos-delta scales per horizon step."""
+    if horizon <= 0:
+        raise ValueError("horizon must be positive")
+    if not qpos_delta_keys:
+        raise ValueError("horizon normalization requires qpos_delta_keys")
+    unknown = set(qpos_delta_keys) - set(action_keys)
+    if unknown:
+        raise ValueError(f"qpos_delta_keys not in action_keys: {sorted(unknown)}")
+    base_low, base_delta = build_norm_vectors(action_keys, nmd, qpos_delta_keys=qpos_delta_keys)
+    low = np.broadcast_to(base_low, (horizon, len(base_low))).copy()
+    high = np.broadcast_to(base_low + base_delta, low.shape).copy()
+    offset = 0
+    for key in action_keys:
+        width = len(parse_field_norms(key, nmd)[0])
+        if key in qpos_delta_keys:
+            if key not in horizon_rms:
+                raise RuntimeError(f"Missing per-horizon RMS scales for '{key}'")
+            scales = np.asarray(horizon_rms[key], dtype=np.float32)
+            if scales.shape[0] < horizon or scales.shape[1:] != (width,):
+                raise ValueError(
+                    f"Invalid per-horizon RMS shape for '{key}': {scales.shape}, "
+                    f"expected at least ({horizon}, {width})"
+                )
+            scales = scales[:horizon]
+            if not np.isfinite(scales).all() or np.any(scales <= 0):
+                raise ValueError(f"Per-horizon RMS scales for '{key}' must be positive and finite")
+            low[:, offset:offset + width] = -scales
+            high[:, offset:offset + width] = scales
+        offset += width
+    return low, high
+
+
 def build_joint_norm_vectors(
     joint_keys: list, nmd: dict, *, use_6d_rotation: bool = False
 ) -> Tuple[Optional[np.ndarray], Optional[np.ndarray]]:
@@ -205,6 +247,33 @@ def load_action_norm_bounds(
         qpos_delta_keys=qpos_delta_keys,
     )
     return nm, nm + nd
+
+
+def load_action_norm_bounds_by_horizon(
+    dataset_name: str,
+    joint_action_mapping_dir: str,
+    *,
+    horizon: int,
+    qpos_delta_keys=(),
+    mapping_cache: Optional[Dict[str, Any]] = None,
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Load per-horizon action bounds from a joint-action mapping."""
+    if mapping_cache is None:
+        mapping_cache = load_joint_action_mapping_cache(joint_action_mapping_dir)
+    mapping = mapping_cache.get(dataset_name)
+    if not mapping:
+        raise RuntimeError(
+            f"[load_action_norm_bounds_by_horizon] No joint_action_mapping for dataset "
+            f"'{dataset_name}'. Check joint_action_mapping_dir."
+        )
+    entry = get_default_mapping_entry(mapping)
+    return build_horizon_norm_bounds(
+        entry["action_keys"],
+        entry["norm_min_delta"],
+        entry.get("qpos_delta_horizon_rms", {}),
+        horizon=horizon,
+        qpos_delta_keys=qpos_delta_keys,
+    )
 
 
 def load_joint_norm_min_delta(

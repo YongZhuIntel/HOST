@@ -39,6 +39,7 @@ from action_utils import (
     decode_6d_to_euler,
     denormalize_action,
     load_action_norm_bounds,
+    load_action_norm_bounds_by_horizon,
     load_joint_keys,
     load_joint_norm_min_delta,
     qpos_delta_columns,
@@ -185,8 +186,13 @@ class SelfGroundedPredictorEval:
         self.use_relative_action      = bool(dcfg.use_relative_action)
         self.qpos_delta_keys          = list(dcfg.get("qpos_delta_keys", None) or [])
         self.qpos_delta_clip          = float(dcfg.get("qpos_delta_clip", None) or 1.0)
+        self.qpos_delta_norm_mode     = dcfg.get("qpos_delta_norm_mode", "shared")
         if self.qpos_delta_keys and self.use_relative_action:
             raise ValueError("qpos_delta_keys and use_relative_action are mutually exclusive")
+        if self.qpos_delta_norm_mode not in ("shared", "per_horizon_rms"):
+            raise ValueError(f"Unknown qpos_delta_norm_mode: {self.qpos_delta_norm_mode}")
+        if self.qpos_delta_norm_mode == "per_horizon_rms" and not self.qpos_delta_keys:
+            raise ValueError("per_horizon_rms requires qpos_delta_keys")
         # Per-dataset image size: (W, H)
         cfg_img_size = getattr(dcfg, 'dataset_image_size', None)
         if cfg_img_size is None:
@@ -306,6 +312,14 @@ class SelfGroundedPredictorEval:
             use_relative_action=self.use_relative_action,
             qpos_delta_keys=self.qpos_delta_keys,
         )
+        self.norm_low_by_horizon = self.norm_high_by_horizon = None
+        if self.qpos_delta_norm_mode == "per_horizon_rms":
+            self.norm_low_by_horizon, self.norm_high_by_horizon = load_action_norm_bounds_by_horizon(
+                dataset_name,
+                self.joint_action_mapping_dir,
+                horizon=self.max_action_len,
+                qpos_delta_keys=self.qpos_delta_keys,
+            )
         self._qpos_delta_columns = (
             qpos_delta_columns(dataset_name, self.joint_action_mapping_dir, self.qpos_delta_keys)
             if self.qpos_delta_keys else []
@@ -1326,22 +1340,34 @@ class SelfGroundedPredictorEval:
 
         action_full = result["action"].cpu().numpy()  # [max_action_len, action_dim+2]
         action_normed = action_full[:, :len(self.norm_low)]
+        norm_low_by_horizon = getattr(self, "norm_low_by_horizon", None)
+        norm_high_by_horizon = getattr(self, "norm_high_by_horizon", None)
         # Bound rare exploding outputs to the training-target clip range ([-1, 1], or
         # +-qpos_delta_clip on qpos-offset columns).
-        bound = np.ones(action_normed.shape[1], dtype=np.float32)
+        bound = np.ones(
+            (action_normed.shape[0], action_normed.shape[1])
+            if norm_low_by_horizon is not None
+            else action_normed.shape[1],
+            dtype=np.float32,
+        )
         for start, dim in self._qpos_delta_columns:
-            bound[start:start + dim] = self.qpos_delta_clip
+            if bound.ndim == 1:
+                bound[start:start + dim] = self.qpos_delta_clip
+            else:
+                bound[:, start:start + dim] = self.qpos_delta_clip
         if np.any(np.abs(action_normed) > 1.5 * bound):
             logger.warning("Clamping out-of-range normalized actions (absmax %.3g)", np.abs(action_normed).max())
         action_normed = np.clip(action_normed, -bound, bound)
 
         # Phase 5: Denormalize (and convert relative→absolute if needed)
+        norm_low = norm_low_by_horizon if norm_low_by_horizon is not None else self.norm_low
+        norm_high = norm_high_by_horizon if norm_high_by_horizon is not None else self.norm_high
         if self.use_relative_action and joints is not None:
             # Step 1: denormalize without 6D→Euler (relative_to_absolute needs 6D)
             action_raw = denormalize_action(
                 action_normed,
-                self.norm_low,
-                self.norm_high,
+                norm_low,
+                norm_high,
                 use_6d_rotation=False,
                 action_col_map=self._action_col_map,
             )
@@ -1355,8 +1381,8 @@ class SelfGroundedPredictorEval:
         else:
             action_raw = denormalize_action(
                 action_normed,
-                self.norm_low,
-                self.norm_high,
+                norm_low,
+                norm_high,
                 use_6d_rotation=self.use_6d_rotation,
                 action_col_map=self._action_col_map,
             )

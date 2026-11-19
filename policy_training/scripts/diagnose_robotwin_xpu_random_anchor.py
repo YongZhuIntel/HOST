@@ -18,7 +18,9 @@ _ensure_project_src.ensure()
 import numpy as np
 import torch
 
-from diagnose_robotwin_xpu_sampling_confirmation import run_prediction, score, target_pair
+from diagnose_robotwin_xpu_sampling_confirmation import (
+    normalization_bounds, run_prediction, score, target_pair,
+)
 from diagnose_robotwin_xpu_sampling_variance import load_fixed_cases
 from evaluate_robotwin_xpu_openloop import ARM_COLUMNS
 from prepare_robotwin_xpu_data import DATASET, VIEWS, write_json
@@ -105,9 +107,10 @@ def main() -> None:
         spec, case = specs[index], cases[index]
         frame = case["frame"]
         qpos = case["observed"][0]
-        raw, clipped = target_pair(qpos, frame, evaluator.max_action_len, evaluator.norm_low,
-                                   evaluator.norm_high, evaluator._qpos_delta_columns,
-                                   evaluator.qpos_delta_clip)
+        raw, clipped = target_pair(
+            qpos, frame, evaluator.max_action_len, *normalization_bounds(evaluator),
+            evaluator._qpos_delta_columns, evaluator.qpos_delta_clip,
+        )
         for seed in args.seeds:
             for steps in (1, 2):
                 normal, _ = run_prediction(evaluator, case, steps, 5.0, seed)

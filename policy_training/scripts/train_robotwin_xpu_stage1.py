@@ -39,7 +39,7 @@ SWITCHABLE_RESUME_DATA_FIELDS = {
     f"{split}.{field}"
     for split in ("train", "val")
     for field in ("data_path", "cam_mapping_dir", "joint_action_mapping_dir")
-}
+} | {f"{split}.qpos_delta_norm_mode" for split in ("train", "val")}
 
 
 def load_fixed_sample_specs(path: Path, data_dir: Path) -> list[dict]:
@@ -192,7 +192,8 @@ def resolve_resume_data_change(previous_data, current_data, *, allow_data_change
     if unexpected:
         raise ValueError(
             "Resume data change includes incompatible fields (only train/val data and mapping "
-            f"paths can switch): {', '.join(unexpected)}"
+            "paths plus qpos-delta normalization mode can switch): "
+            f"{', '.join(unexpected)}"
         )
     if not allow_data_change:
         raise ValueError(
@@ -356,6 +357,8 @@ def train(args):
         raise ValueError("proprio_lr_scale must be finite and positive")
     if args.allow_data_change and args.resume is None:
         raise ValueError("--allow-data-change requires --resume")
+    if args.reset_data_sampler and args.resume is None:
+        raise ValueError("--reset-data-sampler requires --resume")
     if (args.action_noise_sampling_shift is not None
             and (not np.isfinite(args.action_noise_sampling_shift)
                  or args.action_noise_sampling_shift <= 0)):
@@ -541,12 +544,15 @@ def train(args):
         torch.xpu.set_rng_state(state["xpu_rng"], device)
         random.setstate(state["python_rng"])
         np.random.set_state(state["numpy_rng"])
-        if data_transition_fields:
+        reset_data_sampler = bool(data_transition_fields or args.reset_data_sampler)
+        if reset_data_sampler:
             order, cursor = list(range(len(dataset))), 0
             random.shuffle(order)
         else:
             order, cursor = state["sampler"]["order"], state["sampler"]["cursor"]
         del state
+    else:
+        reset_data_sampler = False
     if start_step >= args.max_steps:
         raise ValueError("max_steps must exceed the resumed step")
     gc.collect()
@@ -677,6 +683,7 @@ def train(args):
             config.get("resume_data_transition"), resolve=True,
         ) if config.get("resume_data_transition") is not None else None,
         "resume_sampler_reset_for_data_change": bool(data_transition_fields),
+        "resume_sampler_reset": reset_data_sampler,
         "qpos_encoder_init": args.qpos_encoder_init, "qpos_encoder_updated": proprio_updated,
         "action_mode": args.action_mode, "proprio_lr_scale": args.proprio_lr_scale,
         "video_progress_keys": config.model.video_progress_keys,
@@ -709,8 +716,11 @@ def main():
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--resume", type=Path, help="Local trusted Stage 1 step directory, including training_state.pt")
     parser.add_argument("--allow-data-change", action="store_true",
-                        help="Allow only train/val data and mapping path changes when resuming; "
+                        help="Allow train/val data and mapping path or qpos-delta normalization "
+                             "mode changes when resuming; "
                              "the transition fingerprints are saved in the new checkpoint")
+    parser.add_argument("--reset-data-sampler", action="store_true",
+                        help="Reset the training sampler after resuming, without changing optimizer or RNG state")
     parser.add_argument("--trainable-checkpoint", action="store_true",
                         help="Save Stage 1 trainable parameters relative to the verified released checkpoint")
     parser.add_argument("--fixed-samples", type=Path,
