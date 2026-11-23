@@ -154,6 +154,19 @@ def resolve_feedback_policy(config, previous, requested):
     return transition
 
 
+def resolve_tail_sampling_policy(config, previous, requested):
+    old_policy = bool(previous.data.train.get("sample_episode_tail", False)) if previous is not None else False
+    policy = old_policy if requested is None and previous is not None else (
+        bool(config.data.train.get("sample_episode_tail", False)) if requested is None else requested
+    )
+    config.data.train.sample_episode_tail = policy
+    if previous is not None and policy != old_policy:
+        logger.warning("Explicit resume behavior change: sample_episode_tail %s -> %s; "
+                       "weights/optimizer/RNG are preserved", old_policy, policy)
+        return {"from": old_policy, "to": policy}
+    return None
+
+
 def resolve_action_sampling_shift_transition(previous_scheduler, current_scheduler, explicit_shift):
     old_shift = float(previous_scheduler.get("sampling_shift", previous_scheduler["train_shift"]))
     new_shift = float(current_scheduler["sampling_shift"])
@@ -408,6 +421,15 @@ def train(args):
     config = build_training_config(args)
     previous = OmegaConf.load(args.resume / "config.yaml") if args.resume else None
     feedback_transition = resolve_feedback_policy(config, previous, args.video_progress_keys)
+    tail_transition = resolve_tail_sampling_policy(config, previous, args.sample_episode_tail)
+    if tail_transition:
+        config.resume_tail_sampling_transition = {
+            **tail_transition, "source_checkpoint": str(args.resume.resolve()),
+        }
+    elif previous is not None and previous.get("resume_tail_sampling_transition") is not None:
+        config.resume_tail_sampling_transition = OmegaConf.to_container(
+            previous.resume_tail_sampling_transition, resolve=True,
+        )
     sampling_shift_transition = (
         resolve_action_sampling_shift_transition(
             previous.model.action_scheduler, config.model.action_scheduler,
@@ -437,6 +459,10 @@ def train(args):
                 config.model.action_scheduler.sampling_shift
             )
         for split, values in previous_values["data"].items():
+            if split == "train":
+                values.setdefault("sample_episode_tail", False)
+                if tail_transition:
+                    values["sample_episode_tail"] = tail_transition["to"]
             if "qpos_delta_clip" in current_values["data"].get(split, {}):
                 values.setdefault("qpos_delta_clip", 1.0)
             if args.fixed_samples and split == "train":
@@ -749,6 +775,9 @@ def main():
                         help="LoRA alpha (scale = alpha / rank); defaults to 2 * rank")
     parser.add_argument("--fixed-chunk-span", action="store_true",
                         help="Train every chunk over exactly action_frames frames (no 0.5x-2x speed augmentation)")
+    parser.add_argument("--sample-episode-tail", action=argparse.BooleanOptionalAction, default=None,
+                        help="Sample starts through the episode end and hold the final pose; "
+                             "default off for new runs, inherited on resume unless explicitly changed")
     parser.add_argument("--video-lora-rank", type=int, default=0,
                         help="Video-expert LoRA rank on the frozen video blocks (0 disables)")
     parser.add_argument("--video-lora-alpha", type=float,

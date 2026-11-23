@@ -340,6 +340,7 @@ class CustomDataset(Dataset):
             logging.warning(f"Failed to parse num_view_probs='{args.num_view_probs}': {e}. Defaulting to {{1: 1.0}}")
             self.num_view_probs = {1: 1.0}
         self.skip_no_action = getattr(args, "skip_no_action", False)
+        self.sample_episode_tail = bool(getattr(args, "sample_episode_tail", False))
         self.pad_to_model_dims = bool(getattr(args, "pad_to_model_dims", False))
         # Opt-in joint-space actions: these keys become offsets from the qpos at the
         # observation frame, so a zero prediction holds the current pose.
@@ -1993,7 +1994,8 @@ class CustomDataset(Dataset):
         """
         # Frame count check on primary view (views_paths[0])
         primary_paths = views_paths[0]
-        if len(primary_paths) < T:
+        sample_tail = self.sample_episode_tail and forced_start_idx is None
+        if not primary_paths or (len(primary_paths) < T and not sample_tail):
             logging.error(f"❌ Sample has insufficient frames!")
             logging.error(f"   Required frames (T): {T}")
             logging.error(f"   Available frames: {len(primary_paths)}")
@@ -2006,7 +2008,7 @@ class CustomDataset(Dataset):
                     logging.error(f"   Parent directory: {osp.dirname(first_path)}")
             raise ValueError(f"Insufficient frames: need {T}, got {len(primary_paths)}")
 
-        max_start_idx = len(primary_paths) - T
+        max_start_idx = len(primary_paths) - 1 if sample_tail else len(primary_paths) - T
         if forced_start_idx is None:
             if max_start_idx < 0:
                 raise ValueError(f"Insufficient frames: need {T}, got {len(primary_paths)}")
@@ -2020,23 +2022,28 @@ class CustomDataset(Dataset):
 
         # Build frame indices from action_frames_list or continuous fallback
         if action_frames_list is not None:
-            frame_indices = []
+            raw_frame_indices = []
             cumulative = start_idx
             for af in action_frames_list:
-                frame_indices.append(
-                    min(cumulative, len(primary_paths) - 1)
-                    if forced_start_idx is not None else cumulative
-                )
+                raw_frame_indices.append(cumulative)
                 cumulative += af
         else:
             print('warning: continuous sampling')
-            frame_indices = list(range(start_idx, start_idx + T))
+            raw_frame_indices = list(range(start_idx, start_idx + T))
+
+        frame_indices = [
+            min(idx, len(primary_paths) - 1)
+            if sample_tail or (forced_start_idx is not None and action_frames_list is not None)
+            else idx
+            for idx in raw_frame_indices
+        ]
 
         # Two-stage downsampling (no padding):
         # Stage 1: keyframes (random intervals) -> fixed-fps action indices at self.action_frames
         # Stage 2: action indices -> VAE-compatible video indices via segment-aware downsample
         video_frame_indices = self._downsample_segments_to_vae_indices(
-            frame_indices, self.action_frames, self.action_video_freq_ratio, len(primary_paths)
+            raw_frame_indices if sample_tail else frame_indices,
+            self.action_frames, self.action_video_freq_ratio, len(primary_paths)
         )
 
         agent_unified_size = self._get_target_size(dataset_name)
@@ -3014,7 +3021,9 @@ class CustomDataset(Dataset):
         frames_num = sum(action_frames_per_step)
 
         # Ensure frames_num doesn't exceed available data
-        if frames_num > len(image_tokens_path):
+        if frames_num > len(image_tokens_path) and not (
+            self.sample_episode_tail and fixed_sample is None
+        ):
             # Scale down proportionally
             scale_factor = len(image_tokens_path) / frames_num
             action_frames_per_step = [max(1, int(af * scale_factor)) for af in action_frames_per_step]
@@ -3214,6 +3223,14 @@ class CustomDataset(Dataset):
                               agent_frame_indices[0] + target_action_len + 1),
                     raw_action_len - 1,
                 )
+            elif self.sample_episode_tail:
+                # Preserve the original time span before clipping, so the tail holds
+                # the final pose instead of stretching the remaining motion.
+                desired_end = start_idx + sum(action_frames_per_step[:-1])
+                action_sample_indices = (
+                    np.round(np.linspace(start_idx, desired_end, target_action_len))
+                    .astype(int).clip(0, raw_action_len - 1).tolist()
+                )
             else:
                 action_sample_indices = (
                     np.round(np.linspace(agent_frame_indices[0], agent_frame_indices[-1], target_action_len))
@@ -3251,7 +3268,10 @@ class CustomDataset(Dataset):
             # Progress: frame-level task video position from load_task_video_frames.
             # At eval, model-predicted progress is used to advance the task video window.
             if not drop_task_video and frame_start_progress is not None:
-                if fixed_sample is not None:
+                if fixed_sample is not None or (
+                    self.sample_episode_tail
+                    and start_idx + sum(action_frames_per_step[:-1]) >= raw_action_len
+                ):
                     observed_span = max(agent_frame_indices[-1] - agent_frame_indices[0], 1)
                     fractions = np.clip(
                         (np.asarray(action_sample_indices) - agent_frame_indices[0]) / observed_span,
