@@ -43,6 +43,12 @@ fi
 if [[ -n "${HOST_CHECKPOINT_STEP:-}" ]]; then
     extra_args+=(--checkpoint-step "${HOST_CHECKPOINT_STEP}")
 fi
+if [[ "${HOST_DETERMINISTIC:-0}" == "1" ]]; then
+    extra_args+=(--deterministic)
+elif [[ "${HOST_DETERMINISTIC:-0}" != "0" ]]; then
+    echo "HOST_DETERMINISTIC must be 0 or 1" >&2
+    exit 1
+fi
 
 exec conda run --no-capture-output -n "${CONDA_ENV}" \
     python "${HOST_ROOT}/deploy/host_robotwin_policy.py" \
@@ -51,5 +57,6 @@ exec conda run --no-capture-output -n "${CONDA_ENV}" \
     --views "${VIEWS}" \
     --device "${HOST_DEVICE:-auto}" \
     --port "${HOST_ROBOTWIN_PORT:-8080}" \
+    --execute-steps "${HOST_EXECUTE_STEPS:-24}" \
     "${extra_args[@]}" \
     --diffusion-steps "${HOST_DIFFUSION_STEPS:-20}"

@@ -21,12 +21,24 @@ def _rgb(value, name: str) -> np.ndarray:
     return image
 
 
+def _swap_red_blue(image: np.ndarray) -> np.ndarray:
+    return np.ascontiguousarray(image[..., ::-1])
+
+
 class HostRobotwinPolicy:
-    def __init__(self, evaluator, views: list[str]):
+    def __init__(self, evaluator, views: list[str], execute_steps: int = 24,
+                 deterministic_seed: bool = False):
         if len(views) != 2:
             raise ValueError(f"RoboTwin policy requires exactly two model views, got {views}")
+        max_action_len = int(getattr(evaluator, "max_action_len", 24))
+        if type(execute_steps) is not int or not 1 <= execute_steps <= max_action_len:
+            raise ValueError(
+                f"execute_steps must be an integer in [1, {max_action_len}], got {execute_steps!r}"
+            )
         self.evaluator = evaluator
         self.views = views
+        self.execute_steps = execute_steps
+        self.deterministic_seed = deterministic_seed
         mapping_path = osp.join(
             evaluator.joint_action_mapping_dir,
             f"{evaluator.dataset_name}_joint_action_mapping.json",
@@ -63,9 +75,10 @@ class HostRobotwinPolicy:
         if not self.ready:
             raise RuntimeError("Reset with a multi-camera demonstration before inference")
         try:
-            high = _rgb(request["observation.images.cam_high"], "head camera")
-            left = _rgb(request["observation.images.cam_left_wrist"], "left wrist")
-            right = _rgb(request["observation.images.cam_right_wrist"], "right wrist")
+            # HDF5 demos were JPEG-encoded with OpenCV from RGB arrays; match that decoded order.
+            high = _swap_red_blue(_rgb(request["observation.images.cam_high"], "head camera"))
+            left = _swap_red_blue(_rgb(request["observation.images.cam_left_wrist"], "left wrist"))
+            right = _swap_red_blue(_rgb(request["observation.images.cam_right_wrist"], "right wrist"))
             state = np.asarray(request["observation.state"], dtype=np.float32)
             instruction = request["task"]
         except KeyError as exc:
@@ -77,6 +90,9 @@ class HostRobotwinPolicy:
             raise ValueError("RoboTwin qpos contains non-finite values")
         if not isinstance(instruction, str) or not instruction.strip():
             raise ValueError("RoboTwin task instruction must be a non-empty string")
+        seed = request.get("seed")
+        if seed is not None and (type(seed) is not int or not 0 <= seed < 2**63):
+            raise ValueError("seed must be a nonnegative integer less than 2**63")
 
         wrist_pair = np.concatenate((left, right), axis=1)
         observations = {
@@ -90,10 +106,18 @@ class HostRobotwinPolicy:
             joints[key] = values.tolist() if width > 1 else float(values[0])
             offset += width
 
+        infer_options = {} if seed is None else {"seed": seed}
+        if seed is not None and self.deterministic_seed:
+            import torch
+
+            torch.manual_seed(seed)
+            if torch.xpu.is_available():
+                torch.xpu.manual_seed_all(seed)
         result = self.evaluator.infer_real(
             observations=observations,
             joints=joints,
             instruction=instruction,
+            **infer_options,
         )
         actions = np.asarray(result["action_raw"], dtype=np.float32)
         if actions.ndim != 2 or actions.shape[0] == 0 or actions.shape[1] != 14:
@@ -102,7 +126,12 @@ class HostRobotwinPolicy:
             )
         if not np.isfinite(actions).all():
             raise ValueError("Checkpoint returned non-finite qpos actions")
-        return {"action": actions}
+        if len(actions) < self.execute_steps:
+            raise ValueError(
+                f"Checkpoint returned {len(actions)} actions, fewer than execute_steps="
+                f"{self.execute_steps}"
+            )
+        return {"action": actions[:self.execute_steps]}
 
     def _reset(self, request: dict) -> None:
         self.ready = False
@@ -137,6 +166,10 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--views", required=True, help="Two comma-separated model view names")
     parser.add_argument("--checkpoint-step", type=int)
     parser.add_argument("--diffusion-steps", type=int, default=20)
+    parser.add_argument("--execute-steps", type=int, default=24,
+                        help="Return only the first K actions before replanning (1..action horizon)")
+    parser.add_argument("--deterministic", action="store_true",
+                        help="Enable deterministic PyTorch algorithms for seeded diagnostics")
     parser.add_argument("--device", default="auto")
     parser.add_argument("--text-device", help="Separate device for the text encoder, e.g. xpu:1")
     parser.add_argument("--host", default="0.0.0.0")
@@ -146,6 +179,10 @@ def parse_args() -> argparse.Namespace:
 
 def main() -> None:
     args = parse_args()
+    if args.deterministic:
+        import torch
+
+        torch.use_deterministic_algorithms(True)
     lingbot_root = os.environ.get(
         "LINGBOT_VLA_ROOT", "/llm/zhuyong/vla/lingbot-vla"
     )
@@ -176,13 +213,27 @@ def main() -> None:
         use_task_video=True,
         use_task_description=True,
     )
-    policy = HostRobotwinPolicy(evaluator, views)
+    policy = HostRobotwinPolicy(
+        evaluator, views, execute_steps=args.execute_steps, deterministic_seed=args.deterministic,
+    )
     logging.info("HOST RoboTwin server listening on %s:%d", args.host, args.port)
     WebsocketPolicyServer(
         policy,
         host=args.host,
         port=args.port,
-        metadata={"policy": "HOST", "views": views, "action_dim": 14},
+        metadata={
+            "policy": "HOST", "views": views, "action_dim": 14,
+            "execute_steps": args.execute_steps,
+            "checkpoint_dir": osp.abspath(args.checkpoint_dir),
+            "checkpoint_step": args.checkpoint_step,
+            "dataset_name": args.dataset_name,
+            "diffusion_steps": args.diffusion_steps,
+            "task_window_mode": evaluator.task_window_mode,
+            "progress_diffusion_steps": (
+                evaluator.model.num_inference_steps_progress or args.diffusion_steps
+            ),
+            "deterministic": args.deterministic,
+        },
     ).serve_forever()
 
 

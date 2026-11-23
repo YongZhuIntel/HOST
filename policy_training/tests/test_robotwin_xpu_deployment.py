@@ -1,4 +1,5 @@
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import sys
@@ -9,6 +10,7 @@ from unittest.mock import patch
 
 import numpy as np
 import torch
+import h5py
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "deploy"))
@@ -38,6 +40,12 @@ from train_robotwin_xpu_stage1 import (
 from replay_robotwin_xpu_spike import LORA_GROUPS, lora_group, replay_attention_fp32
 from evaluate_robotwin_xpu_video import score_chunk
 from evaluate_robotwin_xpu_scheme_b import summarize_validation
+from evaluate_robotwin_xpu_expert_replay import (
+    demo_request, historical_comparison, input_request, metadata_check, paired_summary,
+    summarize as summarize_replay,
+)
+from evaluate_robotwin_xpu_instructions import paired_inference, summarize as summarize_instructions
+from evaluate_robotwin_xpu_execution import expert_targets, instrument_topp
 from diagnose_robotwin_xpu_sampling_confirmation import target_pair
 from robotwin_motion_diagnostics import action_diagnostic
 from prepare_robotwin_xpu_data import (
@@ -82,6 +90,7 @@ class RobotwinDeploymentTests(unittest.TestCase):
             _joint_keys=self.keys,
             use_6d_rotation=False,
             use_relative_action=False,
+            max_action_len=24,
             reset=lambda: None,
             set_task_video_frames=self.set_frames,
             infer_real=self.infer_real,
@@ -125,6 +134,220 @@ class RobotwinDeploymentTests(unittest.TestCase):
         self.assertEqual(joints["left_gripper"], 6)
         self.assertEqual(joints["right_arm"], list(range(7, 13)))
         self.assertEqual(joints["right_gripper"], 13)
+
+    def test_inference_swaps_live_red_blue_channels_to_match_demo_frames(self):
+        image = np.empty((4, 4, 3), dtype=np.uint8)
+        image[:] = [11, 22, 33]
+        request = {
+            **self.request,
+            "observation.images.cam_high": image,
+            "observation.images.cam_left_wrist": image,
+            "observation.images.cam_right_wrist": image,
+        }
+        policy = self.policy()
+        policy.infer(request)
+
+        observations = self.inputs["observations"]
+        np.testing.assert_array_equal(observations["head"][0, 0], [33, 22, 11])
+        np.testing.assert_array_equal(observations["wrist"][0, 0], [33, 22, 11])
+        np.testing.assert_array_equal(observations["wrist"][0, 4], [33, 22, 11])
+        np.testing.assert_array_equal(self.frames["head"][0], self.image)
+
+    def test_inference_optional_seed_is_validated_and_forwarded(self):
+        policy = self.policy()
+        policy.infer({**self.request, "seed": 42})
+        self.assertEqual(self.inputs["seed"], 42)
+        policy.infer(self.request)
+        self.assertNotIn("seed", self.inputs)
+        for value in (-1, 2**63, 1.5, True, "42"):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "seed"):
+                policy.infer({**self.request, "seed": value})
+
+    def test_deterministic_policy_resets_global_rng_only_for_seeded_requests(self):
+        policy = HostRobotwinPolicy(self.evaluator, ["head", "wrist"], deterministic_seed=True)
+        policy.infer({"reset": True, "demo_frames": {
+            camera: [self.image.copy()] for camera in ("head_camera", "left_camera", "right_camera")
+        }})
+        with patch("torch.manual_seed") as manual_seed, patch("torch.xpu.is_available", return_value=False):
+            policy.infer(self.request)
+            manual_seed.assert_not_called()
+            policy.infer({**self.request, "seed": 42})
+            manual_seed.assert_called_once_with(42)
+
+    def test_legacy_parity_metadata_does_not_claim_determinism(self):
+        args = SimpleNamespace(checkpoint_dir=self.root, progress_diffusion_steps=10, deterministic=False)
+        metadata = {
+            "policy": "HOST", "views": ["head_camera", "wrist_camera"], "action_dim": 14,
+            "execute_steps": 8, "checkpoint_dir": str(self.root.resolve()), "checkpoint_step": None,
+            "dataset_name": "robotwin_aloha_joint", "diffusion_steps": 1,
+            "progress_diffusion_steps": 10, "task_window_mode": "centered_uniform",
+        }
+        with self.assertRaisesRegex(ValueError, "deterministic"):
+            metadata_check(metadata, args)
+        with self.assertLogs(level="WARNING"):
+            metadata_check(metadata, args, allow_legacy_determinism=True)
+        args.deterministic = True
+        with self.assertRaisesRegex(ValueError, "deterministic"):
+            metadata_check(metadata, args, allow_legacy_determinism=True)
+
+    def test_instruction_comparison_uses_same_window_and_preserves_baseline_progress(self):
+        class FakeEvaluator:
+            predicted_task_frame_idx = 12
+
+            def infer_real(self, *, observations, joints, instruction, seed):
+                initial = self.predicted_task_frame_idx
+                self.predicted_task_frame_idx = initial + (1 if instruction == "training" else 10)
+                return {"video_indices": [initial], "action_raw": np.zeros((24, 14))}
+
+        evaluator = FakeEvaluator()
+        _, comparisons, windows = paired_inference(
+            evaluator, {}, {}, 0, "training", {"unseen_0": "unseen", "seen_0": "seen"},
+        )
+        self.assertEqual(windows, [12])
+        self.assertEqual(set(comparisons), {"unseen_0", "seen_0"})
+        self.assertEqual(evaluator.predicted_task_frame_idx, 13)
+
+    def test_instruction_summary_aggregates_only_unseen_labels(self):
+        def row(label, error):
+            return {
+                "label": label, "motion_group": "static", "training_mae": 0.1,
+                "comparison_mae": error, "action_difference": 0.02,
+                "training_offset": 0.03, "comparison_offset": 0.04,
+            }
+        summary = summarize_instructions([row("unseen_0", 0.2), row("unseen_1", 0.1), row("seen_0", 0.5)])
+        self.assertEqual(summary["unseen_all"]["static"]["count"], 2)
+        self.assertAlmostEqual(summary["unseen_all"]["static"]["mae_difference"], 0.05)
+
+    def test_execution_diagnostic_records_topp_fallbacks_without_suppressing_errors(self):
+        def empty(*args, **kwargs):
+            return (None, np.empty((0, 6)))
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("planning failed")
+
+        task = SimpleNamespace(
+            take_action_cnt=3,
+            robot=SimpleNamespace(
+                left_mplib_planner=SimpleNamespace(TOPP=empty),
+                right_mplib_planner=SimpleNamespace(TOPP=fail),
+            ),
+        )
+        events = []
+        instrument_topp(task, events)
+        path = np.array([[0.0] * 6, [0.1] * 6])
+        task.robot.left_mplib_planner.TOPP(path)
+        with self.assertRaisesRegex(RuntimeError, "planning failed"):
+            task.robot.right_mplib_planner.TOPP(path)
+        self.assertEqual([event["side"] for event in events], ["left", "right"])
+        self.assertEqual([event["step"] for event in events], [3, 3])
+        self.assertAlmostEqual(events[0]["path_max_delta"], 0.1)
+
+    def test_execution_diagnostic_reads_exact_prepared_resampling_indices(self):
+        member = "aloha-agilex_clean_50/data/episode0.hdf5"
+        (self.root / "source.json").write_text(json.dumps({
+            "member": member, "source_fps": 30, "target_fps": 24, "source_indices": [0, 1, 3],
+        }))
+        buffer = BytesIO()
+        with h5py.File(buffer, "w") as data:
+            data["joint_action/vector"] = np.arange(70, dtype=np.float32).reshape(5, 14)
+        archive = SimpleNamespace(read=lambda name: buffer.getvalue() if name == member else None)
+        targets, indices = expert_targets(archive, self.root, 0)
+        np.testing.assert_array_equal(indices, [0, 1, 3])
+        np.testing.assert_array_equal(targets[:, 0], [0, 14, 42])
+
+    def test_replay_requests_match_training_channel_order_without_changing_demo(self):
+        image = np.full((2, 2, 3), [10, 20, 30], dtype=np.uint8)
+        wrist = np.concatenate((image, image), axis=1)
+        frames = {"head_camera": [image], "wrist_camera": [wrist]}
+        demo = demo_request(frames)["demo_frames"]
+        np.testing.assert_array_equal(demo["head_camera"][0], image)
+        np.testing.assert_array_equal(demo["left_camera"][0], image)
+        np.testing.assert_array_equal(demo["right_camera"][0], image)
+        replay = {
+            "qpos": np.zeros((1, 14), dtype=np.float32),
+            "sampled_frames": np.array([0]),
+            **{camera: np.asarray([image]) for camera in demo},
+        }
+        raster = input_request(replay, frames, 0, "raster", "task", 7)
+        rt = input_request(replay, frames, 0, "rt", "task", 7)
+        for field in ("observation.images.cam_high", "observation.images.cam_left_wrist",
+                      "observation.images.cam_right_wrist"):
+            np.testing.assert_array_equal(raster[field][0, 0], [10, 20, 30])
+            np.testing.assert_array_equal(rt[field][0, 0], [30, 20, 10])
+
+    def test_replay_summary_reports_group_ratio_of_mean_errors(self):
+        rows = [
+            {"mode": "raster", "motion_group": "large", "mae_model": model,
+             "mae_hold": hold, "predicted_offset": 0.1, "gripper_mae_model": 0.0}
+            for model, hold in ((0.1, 0.2), (0.3, 0.4))
+        ]
+        result = summarize_replay(rows)
+        self.assertAlmostEqual(result["raster"]["large"]["model_hold_ratio"], 2 / 3)
+        self.assertEqual(result["rt"]["large"]["count"], 0)
+
+    def test_replay_summary_checks_and_scores_paired_cases(self):
+        row = {"episode": 45, "seed": 0, "frame": 8, "motion_group": "large"}
+        rows = [{**row, "mode": "raster", "mae_model": 0.3},
+                {**row, "mode": "rt", "mae_model": 0.2}]
+        result = paired_summary(rows)
+        self.assertAlmostEqual(result["large"]["mean_raster_minus_rt_mae"], 0.1)
+        self.assertEqual(result["large"]["fraction_raster_worse"], 1)
+        with self.assertRaisesRegex(ValueError, "same paired cases"):
+            paired_summary(rows[:1])
+
+    def test_replay_historical_comparison_matches_episode_demo_and_frame(self):
+        prediction = np.full((24, 14), 0.1, dtype=np.float32)
+        history = [{
+            "episode": "/data/lift_pot/episode45", "demo_episode": "/data/lift_pot/episode46",
+            "seed": 0, "free": {"chunks": [{
+                "frame": 0, "motion_group": "static", "reference_qpos": [0.0] * 14,
+                "current_expert": np.zeros((24, 14)).tolist(), "prediction": prediction.tolist(),
+            }]},
+        }]
+        rows = [{
+            "episode": 45, "seed": 0, "frame": 0, "mode": "rt",
+            "demo": "/data/lift_pot/episode46", "motion_group": "static",
+            "mae_hold": 0.0, "mae_model": 0.2, "predicted_offset": 0.2,
+        }]
+        group = historical_comparison(rows, history)["groups"]["static"]
+        self.assertEqual(group["count"], 1)
+        self.assertAlmostEqual(group["historical_mae"], 0.1)
+        self.assertAlmostEqual(group["deployment_rt_mae"], 0.2)
+
+    def test_execute_steps_returns_prefix_and_default_keeps_full_chunk(self):
+        actions = np.arange(24 * 14, dtype=np.float32).reshape(24, 14)
+        self.evaluator.infer_real = lambda **kwargs: {"action_raw": actions}
+        policy = HostRobotwinPolicy(self.evaluator, ["head", "wrist"], execute_steps=8)
+        policy.infer({"reset": True, "demo_frames": {
+            camera: [self.image.copy()] for camera in (
+                "head_camera", "left_camera", "right_camera",
+            )
+        }})
+        response = policy.infer(self.request)
+        self.assertEqual(response["action"].shape, (8, 14))
+        np.testing.assert_array_equal(response["action"], actions[:8])
+
+        full_chunk = self.policy().infer(self.request)
+        self.assertEqual(full_chunk["action"].shape, (24, 14))
+        np.testing.assert_array_equal(full_chunk["action"], actions)
+
+    def test_execute_steps_must_fit_action_horizon(self):
+        for value in (0, 25, 8.0, True):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "execute_steps"):
+                HostRobotwinPolicy(self.evaluator, ["head", "wrist"], execute_steps=value)
+
+    def test_execute_steps_rejects_short_inference_chunk(self):
+        self.evaluator.infer_real = lambda **kwargs: {
+            "action_raw": np.zeros((7, 14), dtype=np.float32)
+        }
+        policy = HostRobotwinPolicy(self.evaluator, ["head", "wrist"], execute_steps=8)
+        policy.infer({"reset": True, "demo_frames": {
+            camera: [self.image.copy()] for camera in (
+                "head_camera", "left_camera", "right_camera",
+            )
+        }})
+        with self.assertRaisesRegex(ValueError, "fewer than execute_steps"):
+            policy.infer(self.request)
 
     def test_rejects_end_effector_checkpoint(self):
         self.evaluator.use_6d_rotation = True
