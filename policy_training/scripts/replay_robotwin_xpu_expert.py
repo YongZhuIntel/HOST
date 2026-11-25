@@ -23,7 +23,13 @@ def main() -> None:
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--episodes", type=int, nargs="+", default=[45, 46, 47, 48, 49])
     parser.add_argument("--stride", type=int, default=8)
+    parser.add_argument("--capture-frames", type=int, nargs="+",
+                        help="Capture these exact 24 fps frame indices instead of using stride")
+    parser.add_argument("--split", choices=("train", "val"), default="val")
     args = parser.parse_args()
+    if args.capture_frames is not None and min(args.capture_frames) < 0:
+        parser.error("Capture frames must be nonnegative")
+    capture_frames = None if args.capture_frames is None else set(args.capture_frames)
     if args.stride < 1 or len(set(args.episodes)) != len(args.episodes) or min(args.episodes) < 0:
         parser.error("episodes must be distinct and nonnegative; stride must be positive")
     if os.environ.get("ROBOTWIN_CAMERA_SHADER") != "default":
@@ -58,7 +64,7 @@ def main() -> None:
         base = "aloha-agilex_clean_50"
         seeds = [int(value) for value in archive.read(f"{base}/seed.txt").split()]
         for episode_id in args.episodes:
-            prepared = args.prepared_dir / "val" / "lift_pot" / f"episode{episode_id}"
+            prepared = args.prepared_dir / args.split / "lift_pot" / f"episode{episode_id}"
             source = json.loads((prepared / "source.json").read_text())
             source_indices = np.asarray(source["source_indices"], dtype=np.int64)
             if (source["source_fps"], source["target_fps"]) != (30, 24):
@@ -95,7 +101,9 @@ def main() -> None:
                     if qpos.shape != (14,) or not np.isfinite(qpos).all():
                         raise ValueError(f"Invalid replay qpos at source frame {source_frame}")
                     replay_qpos.append(qpos)
-                    if frame % args.stride == 0 and frame + 1 < len(source_indices):
+                    capture_frame = (frame % args.stride == 0 if capture_frames is None
+                                     else frame in capture_frames)
+                    if capture_frame and frame + 1 < len(source_indices):
                         obs = task.get_obs()
                         if not np.allclose(obs["joint_action"]["vector"], qpos, atol=1e-6):
                             raise ValueError("Camera observation and replay qpos are not synchronized")
@@ -131,6 +139,8 @@ def main() -> None:
     (args.output_dir / "manifest.json").write_text(json.dumps({
         "archive": str(args.archive.resolve()), "prepared_dir": str(args.prepared_dir.resolve()),
         "episodes": args.episodes, "stride": args.stride,
+        "capture_frames": args.capture_frames,
+        "split": args.split,
         "camera_shader": os.environ["ROBOTWIN_CAMERA_SHADER"],
         "camera_near": float(os.environ["ROBOTWIN_CAMERA_NEAR"]),
     }, indent=2) + "\n")

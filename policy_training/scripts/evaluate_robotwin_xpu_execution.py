@@ -89,9 +89,18 @@ def main():
     parser.add_argument("--episodes", type=int, nargs="+", default=[0, 1, 2])
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--max-actions", type=int, help="Stop after this many executed actions")
+    parser.add_argument("--expected-checkpoint", type=Path, help="Require this model checkpoint on the server")
+    parser.add_argument("--approach-metrics", action="store_true", help="Measure expert path and grasp distances")
     args = parser.parse_args()
     if min(args.episodes) < 0 or len(set(args.episodes)) != len(args.episodes):
         parser.error("Episodes must be distinct and nonnegative")
+    if args.max_actions is not None and args.max_actions < 1:
+        parser.error("--max-actions must be positive")
+    if args.expected_checkpoint is not None:
+        if args.mode != "model":
+            parser.error("--expected-checkpoint requires model mode")
+        args.expected_checkpoint = args.expected_checkpoint.resolve(strict=True)
     if os.environ.get("ROBOTWIN_CAMERA_SHADER") != "default" or os.environ.get("ROBOTWIN_CAMERA_NEAR") != "0.02":
         raise ValueError("Set ROBOTWIN_CAMERA_SHADER=default and ROBOTWIN_CAMERA_NEAR=0.02")
     if os.environ.get("ROBOTWIN_LIFT_POT_MODEL_ID") != "0":
@@ -134,6 +143,8 @@ def main():
                 "diffusion_steps": 1, "task_window_mode": "centered_uniform",
                 "progress_diffusion_steps": 10,
             }
+            if args.expected_checkpoint is not None:
+                expected_metadata["checkpoint_dir"] = str(args.expected_checkpoint)
             for key, value in expected_metadata.items():
                 if server_metadata.get(key) != value:
                     raise ValueError(f"Server metadata mismatch for {key}: {server_metadata.get(key)!r}")
@@ -152,6 +163,8 @@ def main():
             task = lift_pot()
             task.setup_demo(now_ep_num=episode_id, seed=seeds[episode_id], is_test=True, **config)
             try:
+                if args.max_actions is not None:
+                    task.step_lim = min(task.step_lim, args.max_actions)
                 task.set_instruction(instruction)
                 initial = observe_task(task)
                 events = []
@@ -202,13 +215,27 @@ def main():
                     "success": bool(task.eval_success), "actions_executed": task.take_action_cnt,
                     "final": observe_task(task), "topp_events": events, "steps": steps, "chunks": chunks,
                 }
+                if args.approach_metrics:
+                    from evaluate_robotwin_xpu_recovery import WINDOW_STEPS, window_geometry
+
+                    states = [initial] + [row["after"] for row in steps]
+                    phase_steps = tuple(step for step in WINDOW_STEPS if step < len(states))
+                    geometry = window_geometry(task, states, targets, steps=phase_steps)
+                    result["approach_metrics"] = {
+                        str(step): {
+                            "path_error_cm": geometry[str(step)]["path_error_cm"],
+                            "grasp_distance_cm": [
+                                100 * states[step][f"{side}_tcp_to_grasp"] for side in ("left", "right")
+                            ],
+                        } for step in phase_steps
+                    }
                 write_path = args.output_dir / f"episode{episode_id}.json"
                 write_path.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
                 results.append({key: value for key, value in result.items() if key not in ("steps", "chunks")})
                 print(f"\nepisode={episode_id} seed={seeds[episode_id]} success={task.eval_success} "
                       f"actions={task.take_action_cnt} TOPP_events={len(events)}", flush=True)
             finally:
-                task.close_env()
+                task.close_env(clear_cache=True)
         (args.output_dir / "summary.json").write_text(json.dumps({
             "mode": args.mode, "archive": str(args.archive), "prepared_dir": str(args.prepared_dir),
             "camera_shader": "default", "camera_near": 0.02, "pot_model_id": 0,
