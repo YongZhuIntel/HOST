@@ -508,6 +508,25 @@ def train(args):
     args.output_dir.mkdir(parents=True)
     OmegaConf.save(config, args.output_dir / "config.yaml")
     dataset = instantiate(config.data.train)
+    sampler_size = len(dataset)
+    recovery_slots = set()
+    if data_report.get("recovery_episodes"):
+        if not args.balance_recovery_tasks:
+            raise ValueError("Recovery datasets require --balance-recovery-tasks")
+        paths_file = Path(config.data.train.data_path)
+        matching_maps = list(Path(config.data.train.joint_action_mapping_dir).glob(
+            "robotwin_aloha_joint_joint_action_mapping.json"
+        ))
+        if (len(matching_maps) != 1 or file_sha256(matching_maps[0]) != data_report["mapping_sha256"]
+                or file_sha256(paths_file) != data_report["train_list_sha256"]):
+            raise ValueError("Recovery lists/mappings changed after validation")
+        paths = json.loads(paths_file.read_text())
+        sampler_size = len(paths) - data_report["recovery_episodes"]
+        if len(paths) != len(dataset) or not 0 < sampler_size < len(paths):
+            raise ValueError("Recovery data does not match validated sampler size")
+        recovery_slots = {i for i, path in enumerate(paths[:sampler_size]) if Path(path).parent.name == "lift_pot"}
+        if not recovery_slots:
+            raise ValueError("No original lift_pot slots for recovery")
     model = instantiate(config.model, device=str(device), model_dtype=torch.bfloat16)
     if args.resume:
         checkpoint = args.resume / "checkpoints" / "weights" / f"step_{completion['step']:06d}.pt"
@@ -558,7 +577,7 @@ def train(args):
     logger.info("Stage 1 trainable parameters: %d; transformer blocks and visual encoder frozen", trainable)
     optimizer = build_optimizer(model, args.learning_rate, args.proprio_lr_scale, loras.values())
     collator = CustomCollator(512)
-    order, cursor, start_step = list(range(len(dataset))), 0, 0
+    order, cursor, start_step = list(range(sampler_size)), 0, 0
     random.shuffle(order)
     if args.resume:
         state = torch.load(args.resume / "training_state.pt", map_location="cpu", weights_only=False)
@@ -572,7 +591,7 @@ def train(args):
         np.random.set_state(state["numpy_rng"])
         reset_data_sampler = bool(data_transition_fields or args.reset_data_sampler)
         if reset_data_sampler:
-            order, cursor = list(range(len(dataset))), 0
+            order, cursor = list(range(sampler_size)), 0
             random.shuffle(order)
         else:
             order, cursor = state["sampler"]["order"], state["sampler"]["cursor"]
@@ -605,11 +624,19 @@ def train(args):
         proprio_grad_max = 0.0
         sigma_loss_sums = [0.0] * 4
         sigma_counts = [0] * 4
-        for _ in range(args.gradient_accumulation_steps):
+        for microbatch in range(args.gradient_accumulation_steps):
+            slot_rng = (random.Random(f"{args.seed}:{step}:{microbatch}")
+                        if args.balance_recovery_tasks else None)
             if cursor == len(order):
-                random.shuffle(order)
+                (slot_rng or random).shuffle(order)
                 cursor = 0
-            sample = collator([dataset._get_single_item(order[cursor])])
+            index = order[cursor]
+            if slot_rng is not None and index in recovery_slots:
+                # Replace only original lift_pot slots; the other tasks keep identical schedules.
+                offset = slot_rng.randrange(len(recovery_slots) + len(dataset) - sampler_size)
+                if offset >= len(recovery_slots):
+                    index = sampler_size + offset - len(recovery_slots)
+            sample = collator([dataset._get_single_item(index)])
             cursor += 1
             rng_before = (torch.get_rng_state(), torch.xpu.get_rng_state(device))
             offload = torch.autograd.graph.save_on_cpu(
@@ -710,6 +737,8 @@ def train(args):
         ) if config.get("resume_data_transition") is not None else None,
         "resume_sampler_reset_for_data_change": bool(data_transition_fields),
         "resume_sampler_reset": reset_data_sampler,
+        "balanced_recovery_tasks": args.balance_recovery_tasks,
+        "recovery_episodes": len(dataset) - sampler_size,
         "qpos_encoder_init": args.qpos_encoder_init, "qpos_encoder_updated": proprio_updated,
         "action_mode": args.action_mode, "proprio_lr_scale": args.proprio_lr_scale,
         "video_progress_keys": config.model.video_progress_keys,
@@ -747,6 +776,8 @@ def main():
                              "the transition fingerprints are saved in the new checkpoint")
     parser.add_argument("--reset-data-sampler", action="store_true",
                         help="Reset the training sampler after resuming, without changing optimizer or RNG state")
+    parser.add_argument("--balance-recovery-tasks", action="store_true",
+                        help="Use a paired task schedule and sample recovery only in lift_pot slots")
     parser.add_argument("--trainable-checkpoint", action="store_true",
                         help="Save Stage 1 trainable parameters relative to the verified released checkpoint")
     parser.add_argument("--fixed-samples", type=Path,

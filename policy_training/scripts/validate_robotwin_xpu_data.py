@@ -81,11 +81,26 @@ def encode_instructions(root: Path, model_root: Path, device: torch.device) -> N
     write_json(manifest_path, manifest)
 
 
-def validate(root: Path, all_samples: bool) -> dict:
+def validate(root: Path, all_samples: bool, *, recovery_base: Path | None = None) -> dict:
     config = OmegaConf.load(root / "data_config.yaml")
     paths_by_split = {split: episode_paths(root, split) for split in ("train", "val")}
     if set(paths_by_split["train"]) & set(paths_by_split["val"]):
         raise ValueError("Train/validation episode overlap")
+    if any(len(paths) != len(set(paths)) for paths in paths_by_split.values()):
+        raise ValueError("Duplicate episode paths")
+    original_train = paths_by_split["train"]
+    recovery_paths = set()
+    joint_file = f"{DATASET}_joint_action_mapping.json"
+    mapping = json.loads((root / "mappings" / joint_file).read_text())
+    if recovery_base is not None:
+        original_train = episode_paths(recovery_base, "train")
+        if (paths_by_split["train"][:len(original_train)] != original_train
+                or paths_by_split["val"] != episode_paths(recovery_base, "val")):
+            raise ValueError("Recovery dataset must preserve original train and validation lists")
+        recovery_paths = set(paths_by_split["train"][len(original_train):])
+        base_mapping = json.loads((recovery_base / "mappings" / joint_file).read_text())
+        if not recovery_paths or mapping != {str(root): base_mapping[str(recovery_base)]}:
+            raise ValueError("Recovery dataset must preserve the entire original normalization entry")
     lengths = []
     train_qpos = []
     for split, paths in paths_by_split.items():
@@ -100,20 +115,41 @@ def validate(root: Path, all_samples: bool) -> dict:
             ])
             if qpos.shape != (len(data), 14) or not np.isfinite(qpos).all():
                 raise ValueError(f"Invalid converted qpos: {path}")
-            if split == "train":
+            partial = path in recovery_paths
+            if split == "train" and not partial:
                 train_qpos.append(qpos)
             n = len(data)
             lengths.append(n)
             progress = json.loads((path / "info_dtw.json").read_text())
             aligned = progress["aligned_progress"]
             values = np.asarray([aligned[str(i)] for i in range(n)])
-            if not np.isfinite(values).all() or np.any(np.diff(values) < 0) or values[0] != 0 or values[-1] != 1:
+            start = 0.0
+            if partial:
+                if path.parent != root / "train" / "lift_pot":
+                    raise ValueError(f"Recovery data must be train-only lift_pot: {path}")
+                metadata = json.loads((path / "source.json").read_text())
+                source = Path(metadata["source_episode"])
+                if source not in original_train or source.parent.name != "lift_pot":
+                    raise ValueError(f"Invalid recovery source: {path}")
+                source_info = json.loads((source / "info_dtw.json").read_text())
+                start = source_info["aligned_progress"][str(metadata["target_frame"])]
+                if not 0 < start < 1 or progress["ref_path"] != source_info["ref_path"]:
+                    raise ValueError(f"Invalid recovery phase/reference: {path}")
+                for name in ("instruction.txt", "instruction.pt"):
+                    if (path / name).read_bytes() != (source / name).read_bytes():
+                        raise ValueError(f"Recovery instruction cache differs from source: {path}")
+            if not np.isfinite(values).all() or np.any(np.diff(values) < 0) or values[0] != start or values[-1] != 1:
                 raise ValueError(f"Invalid progress: {path}")
             reference = Path(progress["ref_path"])
             if reference not in paths_by_split["train"] or reference.parent.name != path.parent.name:
                 raise ValueError(f"Reference leakage/task mismatch: {path}")
             peers = [Path(peer) for peer in json.loads((path / "task_paths.json").read_text())["same"]]
-            if not peers or any(peer == path or peer not in allowed or peer.parent != path.parent for peer in peers):
+            peer_group = set(original_train) - recovery_paths if partial else allowed
+            if not peers or any(
+                peer == path or peer not in peer_group or
+                (peer.parent.name != "lift_pot" if partial else peer.parent != path.parent)
+                for peer in peers
+            ):
                 raise ValueError(f"Task-peer leakage: {path}")
             for view in ("head_camera", "wrist_camera"):
                 if len(list((path / view).glob("*.jpg"))) != n:
@@ -127,7 +163,6 @@ def validate(root: Path, all_samples: bool) -> dict:
             ):
                 raise ValueError(f"Invalid real T5 cache: {path}")
     combined = np.concatenate(train_qpos)
-    mapping = json.loads((root / "mappings" / f"{DATASET}_joint_action_mapping.json").read_text())
     statistics = mapping[str(root)]["norm_min_delta"]
     keys = mapping[str(root)]["joint_keys"]
     stored_min = np.concatenate([statistics[key]["min"] for key in keys])
@@ -142,10 +177,12 @@ def validate(root: Path, all_samples: bool) -> dict:
     random.seed(42)
     np.random.seed(42)
     for split, paths in paths_by_split.items():
+        if split == "train" and recovery_paths:
+            config.data.train.sample_episode_tail = True
         dataset = instantiate(config.data[split])
         indices = range(len(paths)) if all_samples else [
             next(i for i, path in enumerate(paths) if path.parent.name == task) for task in TRAIN_TASKS
-        ]
+        ] + [i for i, path in enumerate(paths) if path in recovery_paths]
         for index in indices:
             sample = dataset._get_single_item(index)
             if (
@@ -174,6 +211,11 @@ def validate(root: Path, all_samples: bool) -> dict:
         "data_config_sha256": hashlib.sha256((root / "data_config.yaml").read_bytes()).hexdigest(),
         "samples": sample_reports,
     }
+    if recovery_base is not None:
+        report["recovery_base"] = str(recovery_base)
+        report["recovery_episodes"] = len(recovery_paths)
+        report["mapping_sha256"] = hashlib.sha256((root / "mappings" / joint_file).read_bytes()).hexdigest()
+        report["train_list_sha256"] = hashlib.sha256(Path(config.data.train.data_path).read_bytes()).hexdigest()
     write_json(root / "data_validation_report.json", report)
     logger.info("Data validation passed: %d episodes, %d loaded samples", report["episodes"], len(sample_reports))
     return report
@@ -186,11 +228,15 @@ def main() -> None:
     parser.add_argument("--text-device", default="xpu:1")
     parser.add_argument("--encode-text", action="store_true")
     parser.add_argument("--all-samples", action="store_true", help="Load all episodes, not just each task/split")
+    parser.add_argument("--recovery-base", type=Path)
     args = parser.parse_args()
     args.data_dir = args.data_dir.resolve()
     if args.encode_text:
+        if args.recovery_base:
+            parser.error("Do not encode text through recovery lists; they reference original episodes")
         encode_instructions(args.data_dir, args.model_root, resolve_torch_device(args.text_device))
-    validate(args.data_dir, args.all_samples)
+    validate(args.data_dir, args.all_samples,
+             recovery_base=args.recovery_base.resolve(strict=True) if args.recovery_base else None)
 
 
 if __name__ == "__main__":
