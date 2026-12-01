@@ -42,6 +42,20 @@ SWITCHABLE_RESUME_DATA_FIELDS = {
 } | {f"{split}.qpos_delta_norm_mode" for split in ("train", "val")}
 
 
+def balanced_recovery_index(index, recovery_slots, sampler_size, dataset_size, rng, probability=None):
+    if index not in recovery_slots:
+        return index
+    recovery_count = dataset_size - sampler_size
+    if recovery_count <= 0:
+        raise ValueError("Recovery slots require recovery episodes")
+    if probability is None:
+        offset = rng.randrange(len(recovery_slots) + recovery_count)
+        return sampler_size + offset - len(recovery_slots) if offset >= len(recovery_slots) else index
+    if not np.isfinite(probability) or not 0 <= probability <= 1:
+        raise ValueError("Recovery mixture probability must be between 0 and 1")
+    return sampler_size + rng.randrange(recovery_count) if rng.random() < probability else index
+
+
 def load_fixed_sample_specs(path: Path, data_dir: Path) -> list[dict]:
     cases = json.loads(path.read_text())
     if not isinstance(cases, dict) or not isinstance(cases.get("cases"), list) or not cases["cases"]:
@@ -527,6 +541,8 @@ def train(args):
         recovery_slots = {i for i, path in enumerate(paths[:sampler_size]) if Path(path).parent.name == "lift_pot"}
         if not recovery_slots:
             raise ValueError("No original lift_pot slots for recovery")
+    elif args.recovery_mix_probability is not None:
+        raise ValueError("--recovery-mix-probability requires a validated recovery dataset")
     model = instantiate(config.model, device=str(device), model_dtype=torch.bfloat16)
     if args.resume:
         checkpoint = args.resume / "checkpoints" / "weights" / f"step_{completion['step']:06d}.pt"
@@ -616,6 +632,8 @@ def train(args):
     max_observed_action_loss = 0.0
     observed_losses = []
     skipped = []
+    lift_pot_slot_count = 0
+    recovery_sample_count = 0
     for step in range(start_step + 1, args.max_steps + 1):
         step_start = time.monotonic()
         optimizer.zero_grad(set_to_none=True)
@@ -633,9 +651,10 @@ def train(args):
             index = order[cursor]
             if slot_rng is not None and index in recovery_slots:
                 # Replace only original lift_pot slots; the other tasks keep identical schedules.
-                offset = slot_rng.randrange(len(recovery_slots) + len(dataset) - sampler_size)
-                if offset >= len(recovery_slots):
-                    index = sampler_size + offset - len(recovery_slots)
+                lift_pot_slot_count += 1
+                index = balanced_recovery_index(index, recovery_slots, sampler_size, len(dataset), slot_rng,
+                                                args.recovery_mix_probability)
+                recovery_sample_count += index >= sampler_size
             sample = collator([dataset._get_single_item(index)])
             cursor += 1
             rng_before = (torch.get_rng_state(), torch.xpu.get_rng_state(device))
@@ -739,6 +758,8 @@ def train(args):
         "resume_sampler_reset": reset_data_sampler,
         "balanced_recovery_tasks": args.balance_recovery_tasks,
         "recovery_episodes": len(dataset) - sampler_size,
+        "recovery_mix_probability": args.recovery_mix_probability,
+        "lift_pot_slots_seen": lift_pot_slot_count, "recovery_samples_seen": recovery_sample_count,
         "qpos_encoder_init": args.qpos_encoder_init, "qpos_encoder_updated": proprio_updated,
         "action_mode": args.action_mode, "proprio_lr_scale": args.proprio_lr_scale,
         "video_progress_keys": config.model.video_progress_keys,
@@ -778,6 +799,8 @@ def main():
                         help="Reset the training sampler after resuming, without changing optimizer or RNG state")
     parser.add_argument("--balance-recovery-tasks", action="store_true",
                         help="Use a paired task schedule and sample recovery only in lift_pot slots")
+    parser.add_argument("--recovery-mix-probability", type=float,
+                        help="Probability of recovery within lift_pot slots; default uses episode counts")
     parser.add_argument("--trainable-checkpoint", action="store_true",
                         help="Save Stage 1 trainable parameters relative to the verified released checkpoint")
     parser.add_argument("--fixed-samples", type=Path,
@@ -819,6 +842,11 @@ def main():
     parser.add_argument("--max-action-loss", type=float, default=1e4,
                         help="Abort before update if a microbatch's weighted action loss exceeds this safety limit")
     args = parser.parse_args()
+    if args.recovery_mix_probability is not None and (
+        not args.balance_recovery_tasks or not np.isfinite(args.recovery_mix_probability)
+        or not 0 <= args.recovery_mix_probability <= 1
+    ):
+        parser.error("--recovery-mix-probability requires --balance-recovery-tasks and a value in [0, 1]")
     if args.lora_rank < 0 or args.video_lora_rank < 0:
         parser.error("LoRA ranks must be >= 0")
     if not np.isfinite(args.qpos_delta_clip) or args.qpos_delta_clip < 1.0:

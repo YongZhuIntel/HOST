@@ -152,10 +152,11 @@ case "${1:-}" in
         done
         ;;
     evaluate)
+        ab="${AB_DIR:-$run/ab}"
         for branch in control recovery; do
-            rollout "$run/ab/$branch/step_8154" "$run/ab/eval_$branch" "0 1 2" --approach-metrics
+            rollout "$ab/$branch/step_8154" "$ab/eval_$branch" "0 1 2" --approach-metrics
         done
-        python - "$run/ab" <<'PY'
+        python - "$ab" <<'PY'
 import json
 import sys
 from pathlib import Path

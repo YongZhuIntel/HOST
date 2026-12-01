@@ -1215,6 +1215,14 @@ class CustomDataset(Dataset):
         """
         video_info = self.data[index]
         dataset_name = video_info['dataset']
+        partial_path = osp.join(video_info['video_dir'], 'partial_segment.json')
+        partial_segment = False
+        if osp.isfile(partial_path):
+            with open(partial_path, encoding='utf-8') as stream:
+                marker = json.load(stream)
+            if marker.get('kind') != 'recovery_partial_v1':
+                raise ValueError(f"Unknown partial segment marker: {partial_path}")
+            partial_segment = True
 
         if forced_views is not None:
             # Eval path: skip view discovery and selection.
@@ -1367,6 +1375,7 @@ class CustomDataset(Dataset):
             '_progress_list': progress_list,      # list[float] sorted by frame index, or None
             '_indicator_list': indicator_list,    # list[str] per frame, or None
             '_task_video_available': task_video_available, # bool
+            '_partial_segment': partial_segment,
             '_ep_raw': _ep_raw,                   # raw episode dict; None if actions not loaded
             'static_keep_ratio': static_keep_ratio,  # float in (0, 1]: frames retained after static removal
             'context': text_context,
@@ -1969,7 +1978,7 @@ class CustomDataset(Dataset):
 
     def random_frames_to_tensor(
         self, views_paths, T, action_prompt=None, action_frames_list=None,
-        dataset_name=None, forced_start_idx=None,
+        dataset_name=None, forced_start_idx=None, partial_segment=False,
     ):
         """
         Sample frames from all camera views simultaneously using shared frame indices.
@@ -1994,8 +2003,9 @@ class CustomDataset(Dataset):
         """
         # Frame count check on primary view (views_paths[0])
         primary_paths = views_paths[0]
-        sample_tail = self.sample_episode_tail and forced_start_idx is None
-        if not primary_paths or (len(primary_paths) < T and not sample_tail):
+        sample_tail = self.sample_episode_tail and forced_start_idx is None and not partial_segment
+        required_frames = sum(action_frames_list[:-1]) + 1 if partial_segment and action_frames_list else T
+        if not primary_paths or (len(primary_paths) < required_frames and not sample_tail):
             logging.error(f"❌ Sample has insufficient frames!")
             logging.error(f"   Required frames (T): {T}")
             logging.error(f"   Available frames: {len(primary_paths)}")
@@ -2006,16 +2016,16 @@ class CustomDataset(Dataset):
                     logging.error(f"   Video source: {first_path.split('::')[0].replace('video://', '')}")
                 else:
                     logging.error(f"   Parent directory: {osp.dirname(first_path)}")
-            raise ValueError(f"Insufficient frames: need {T}, got {len(primary_paths)}")
+            raise ValueError(f"Insufficient frames: need {required_frames}, got {len(primary_paths)}")
 
-        max_start_idx = len(primary_paths) - 1 if sample_tail else len(primary_paths) - T
+        max_start_idx = len(primary_paths) - 1 if sample_tail else len(primary_paths) - required_frames
         if forced_start_idx is None:
             if max_start_idx < 0:
                 raise ValueError(f"Insufficient frames: need {T}, got {len(primary_paths)}")
             start_idx = random.randint(0, max_start_idx)
         else:
             start_idx = int(forced_start_idx)
-            if not 0 <= start_idx < len(primary_paths):
+            if not 0 <= start_idx < len(primary_paths) or (partial_segment and start_idx > max_start_idx):
                 raise ValueError(
                     f"Forced start frame {start_idx} is outside [0, {len(primary_paths) - 1}]"
                 )
@@ -2033,7 +2043,8 @@ class CustomDataset(Dataset):
 
         frame_indices = [
             min(idx, len(primary_paths) - 1)
-            if sample_tail or (forced_start_idx is not None and action_frames_list is not None)
+            if sample_tail or (forced_start_idx is not None and action_frames_list is not None
+                               and not partial_segment)
             else idx
             for idx in raw_frame_indices
         ]
@@ -2955,6 +2966,7 @@ class CustomDataset(Dataset):
         indicator_list       = scene.pop('_indicator_list', None)   # list[str] or None
         task_video_available = scene.pop('_task_video_available', False)
         static_keep_ratio    = scene.pop('static_keep_ratio', 1.0)  # float in (0, 1]
+        partial_segment      = scene.pop('_partial_segment', False)
         context = scene.pop('context', None)
         context_mask = scene.pop('context_mask', None)
         # Resolve views and dataset info
@@ -3021,7 +3033,7 @@ class CustomDataset(Dataset):
         frames_num = sum(action_frames_per_step)
 
         # Ensure frames_num doesn't exceed available data
-        if frames_num > len(image_tokens_path) and not (
+        if frames_num > len(image_tokens_path) and not partial_segment and not (
             self.sample_episode_tail and fixed_sample is None
         ):
             # Scale down proportionally
@@ -3042,6 +3054,7 @@ class CustomDataset(Dataset):
                 action_frames_list=action_frames_per_step,
                 dataset_name=dataset_name,
                 forced_start_idx=(fixed_sample['frame'] if fixed_sample is not None else None),
+                partial_segment=partial_segment,
             )
             (
                 action_tokens,
@@ -3056,6 +3069,7 @@ class CustomDataset(Dataset):
                 action_frames_list=action_frames_per_step,
                 dataset_name=dataset_name,
                 forced_start_idx=(fixed_sample['frame'] if fixed_sample is not None else None),
+                partial_segment=partial_segment,
             )
             (
                 _,

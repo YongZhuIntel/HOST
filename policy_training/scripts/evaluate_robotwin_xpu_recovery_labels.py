@@ -60,7 +60,12 @@ def dataset_case(dataset, index, frame, demo):
     def frames(*args, **kwargs):
         if kwargs.get("forced_start_idx") is not None:
             raise ValueError("Expected ordinary tail-enabled training sampling")
-        with patch("random.randint", return_value=frame) as choose:
+        def choose_frame(low, high):
+            if not low <= frame <= high:
+                raise ValueError(f"Requested frame {frame} outside training sample bounds [{low}, {high}]")
+            return frame
+
+        with patch("random.randint", side_effect=choose_frame) as choose:
             result = sample_frames(*args, **kwargs)
         if choose.call_count != 1 or result[1] != frame:
             raise ValueError("Could not pin only the training start-index draw")
@@ -93,19 +98,26 @@ def prepare(args):
     from evaluate_robotwin_xpu_openloop import path_targets
 
     run, output = args.run_dir, args.output_dir
-    config = OmegaConf.load(run / "ab/recovery/config.yaml")
+    config_path = args.training_config or run / "ab/recovery/config.yaml"
+    candidates = args.candidates_dir or run / "candidates"
+    augmented = args.augmented_dir or run / "augmented"
+    config = OmegaConf.load(config_path)
+    if args.augmented_dir is not None:
+        augmented_data = OmegaConf.load(augmented / "data_config.yaml").data.train
+        for field in ("data_path", "cam_mapping_dir", "joint_action_mapping_dir"):
+            config.data.train[field] = augmented_data[field]
     dataset = instantiate(config.data.train)
     if not dataset.sample_episode_tail or dataset.fixed_samples or dataset.T != 2 or dataset.action_frames != 24:
         raise ValueError("Expected the actual tail-enabled, fixed-span training configuration")
     paths = [Path(p) for p in read_json(Path(config.data.train.data_path))]
-    accepted = [r for r in read_json(run / "candidates/summary.json")["cases"] if r.get("suffix_success")]
+    accepted = [r for r in read_json(candidates / "summary.json")["cases"] if r.get("suffix_success")]
     if args.limit:
         accepted = [accepted[i] for i in np.linspace(0, len(accepted) - 1, min(args.limit, len(accepted)), dtype=int)]
     output.mkdir()
     (output / "inputs").mkdir()
     cases = []
     for row in accepted:
-        episode = run / "augmented/train/lift_pot" / f"recovery_episode{row['episode']}_step{row['step']}"
+        episode = augmented / "train/lift_pot" / f"recovery_episode{row['episode']}_step{row['step']}"
         source = read_json(episode / "source.json")
         expert = Path(source["source_episode"])
         common_peers = set(read_json(episode / "task_paths.json")["same"]) & set(
@@ -113,7 +125,7 @@ def prepare(args):
         )
         preferred = str(expert.parent / "episode3")
         demo = Path(preferred if preferred in common_peers else sorted(common_peers)[0])
-        with np.load(run / "candidates" / f"episode{row['episode']}_step{row['step']}.npz") as arrays:
+        with np.load(candidates / f"episode{row['episode']}_step{row['step']}.npz") as arrays:
             boundary = int(np.flatnonzero(arrays["stage"] == "expert_suffix")[0])
             peaks = moving_frames(arrays["qpos"], boundary)
         if boundary < 10:
@@ -161,7 +173,8 @@ def prepare(args):
         "run_dir": str(run), "cases": cases,
         "target_semantics": "Exact ordinary Dataset sample: round(linspace(t,t+24,24)), end-clipped",
         "control": "Expert image/qpos, recovery-start demo window and progress; own expert action labels",
-        "training_config_sha256": sha256(run / "ab/recovery/config.yaml"),
+        "training_config_sha256": sha256(config_path),
+        "augmented_data_config_sha256": sha256(augmented / "data_config.yaml"),
     })
 
 
@@ -306,7 +319,7 @@ def score(args):
     cases = {c["id"]: c for c in manifest["cases"]}
     predictions = []
     paired_keys = None
-    for label in ("baseline", "control", "recovery"):
+    for label in args.score_labels:
         complete = read_json(args.output_dir / f"complete_{label}.json")
         path = args.output_dir / f"predictions_{label}.jsonl"
         if sha256(path) != complete["predictions_sha256"]:
@@ -362,20 +375,22 @@ def score(args):
         for mode in sorted({r["mode"] for r in scored}):
             selection = [r for r in scored if r["kind"] == kind and r["mode"] == mode]
             by_label = {}
-            for label in ("baseline", "control", "recovery"):
+            for label in args.score_labels:
                 selected = [r for r in selection if r["label"] == label]
                 by_label[label] = {"runs": len(selected), **{
                     name: np.mean([r[name] for r in selected], axis=0).tolist() for name in metrics
                 }}
-            selected = [r for r in selection if r["label"] == "control"]
+            hold_label = "control" if "control" in args.score_labels else args.score_labels[0]
+            selected = [r for r in selection if r["label"] == hold_label]
             by_label["hold"] = {name: np.mean([r["hold"][name] for r in selected], axis=0).tolist()
                                 for name in metrics if name != "normalized_first8_mse"}
-            a = {(r["case"], r["seed"]): r for r in selected}
-            b = {(r["case"], r["seed"]): r for r in selection if r["label"] == "recovery"}
-            by_label["recovery_beats_control_fraction_endpoint_left_right"] = np.mean([
-                np.asarray(b[key]["tcp_error_cm_at_1_4_8"])[-1] < np.asarray(a[key]["tcp_error_cm_at_1_4_8"])[-1]
-                for key in a
-            ], axis=0).tolist()
+            if "control" in args.score_labels and "recovery" in args.score_labels:
+                a = {(r["case"], r["seed"]): r for r in selected}
+                b = {(r["case"], r["seed"]): r for r in selection if r["label"] == "recovery"}
+                by_label["recovery_beats_control_fraction_endpoint_left_right"] = np.mean([
+                    np.asarray(b[key]["tcp_error_cm_at_1_4_8"])[-1] < np.asarray(a[key]["tcp_error_cm_at_1_4_8"])[-1]
+                    for key in a
+                ], axis=0).tolist()
             summary[kind][mode] = by_label
     write_json(args.output_dir / "summary.json", {
         "summary": summary, "rows": scored, "cases_manifest_sha256": sha256(args.output_dir / "cases.json"),
@@ -391,6 +406,12 @@ def main():
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--checkpoint", type=Path)
     parser.add_argument("--label", choices=("baseline", "control", "recovery"))
+    parser.add_argument("--score-labels", nargs="+", choices=("baseline", "control", "recovery"),
+                        default=["baseline", "control", "recovery"])
+    parser.add_argument("--training-config", type=Path,
+                        help="Use this pre-training config instead of the recovery branch config")
+    parser.add_argument("--candidates-dir", type=Path, help="Audited candidate directory")
+    parser.add_argument("--augmented-dir", type=Path, help="Prepared dataset root")
     parser.add_argument("--seeds", nargs="+", type=int, default=[0, 1])
     parser.add_argument("--progress-modes", nargs="+", choices=("teacher", "predicted"), default=["teacher", "predicted"])
     parser.add_argument("--limit", type=int)
@@ -400,6 +421,12 @@ def main():
     args = parser.parse_args()
     args.run_dir = args.run_dir.resolve(strict=True)
     args.output_dir = args.output_dir.resolve()
+    for name in ("training_config", "candidates_dir", "augmented_dir"):
+        value = getattr(args, name)
+        if value is not None:
+            setattr(args, name, value.resolve(strict=True))
+    if len(set(args.score_labels)) != len(args.score_labels):
+        parser.error("--score-labels must not contain duplicates")
     if args.mode == "predict":
         if args.checkpoint is None or args.label is None:
             parser.error("predict requires --checkpoint and --label")

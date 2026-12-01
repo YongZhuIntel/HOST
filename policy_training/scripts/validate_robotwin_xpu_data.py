@@ -116,6 +116,12 @@ def validate(root: Path, all_samples: bool, *, recovery_base: Path | None = None
             if qpos.shape != (len(data), 14) or not np.isfinite(qpos).all():
                 raise ValueError(f"Invalid converted qpos: {path}")
             partial = path in recovery_paths
+            partial_marker = path / "partial_segment.json"
+            is_partial_segment = partial_marker.is_file()
+            if is_partial_segment and (not partial or json.loads(partial_marker.read_text()) != {
+                "kind": "recovery_partial_v1"
+            }):
+                raise ValueError(f"Invalid partial recovery marker: {path}")
             if split == "train" and not partial:
                 train_qpos.append(qpos)
             n = len(data)
@@ -124,10 +130,13 @@ def validate(root: Path, all_samples: bool, *, recovery_base: Path | None = None
             aligned = progress["aligned_progress"]
             values = np.asarray([aligned[str(i)] for i in range(n)])
             start = 0.0
+            expected_progress = None
             if partial:
                 if path.parent != root / "train" / "lift_pot":
                     raise ValueError(f"Recovery data must be train-only lift_pot: {path}")
                 metadata = json.loads((path / "source.json").read_text())
+                if "expert_frames" in metadata and not is_partial_segment:
+                    raise ValueError(f"Partial recovery is missing its segment marker: {path}")
                 source = Path(metadata["source_episode"])
                 if source not in original_train or source.parent.name != "lift_pot":
                     raise ValueError(f"Invalid recovery source: {path}")
@@ -135,10 +144,34 @@ def validate(root: Path, all_samples: bool, *, recovery_base: Path | None = None
                 start = source_info["aligned_progress"][str(metadata["target_frame"])]
                 if not 0 < start < 1 or progress["ref_path"] != source_info["ref_path"]:
                     raise ValueError(f"Invalid recovery phase/reference: {path}")
+                if is_partial_segment:
+                    frames = np.asarray(metadata["expert_frames"])
+                    boundary = metadata["suffix_start"]
+                    source_rows = json.loads((source / f"{source.name}.json").read_text())["data"]
+                    if (frames.shape != (n,) or not np.issubdtype(frames.dtype, np.integer)
+                            or not isinstance(boundary, int) or not 2 <= boundary < n
+                            or not 24 <= n - boundary <= 48
+                            or np.any(frames[:boundary] != metadata["target_frame"])
+                            or not np.array_equal(
+                                frames[boundary:],
+                                np.arange(metadata["target_frame"] + 1,
+                                          metadata["target_frame"] + 1 + n - boundary))
+                            or frames[-1] >= len(source_rows)):
+                        raise ValueError(f"Invalid partial recovery source frames: {path}")
+                    source_values = source_info["aligned_progress"]
+                    expected_progress = np.asarray([source_values[str(i)] for i in frames])
+                    source_qpos = np.asarray([
+                        row["left_arm"] + [row["left_gripper"]] + row["right_arm"] + [row["right_gripper"]]
+                        for row in source_rows
+                    ])
+                    if not np.allclose(qpos[boundary:], source_qpos[frames[boundary:]], rtol=0, atol=1e-6):
+                        raise ValueError(f"Partial recovery suffix differs from expert targets: {path}")
                 for name in ("instruction.txt", "instruction.pt"):
                     if (path / name).read_bytes() != (source / name).read_bytes():
                         raise ValueError(f"Recovery instruction cache differs from source: {path}")
-            if not np.isfinite(values).all() or np.any(np.diff(values) < 0) or values[0] != start or values[-1] != 1:
+            if (not np.isfinite(values).all() or np.any(np.diff(values) < 0) or values[0] != start
+                    or (expected_progress is None and values[-1] != 1)
+                    or (expected_progress is not None and not np.array_equal(values, expected_progress))):
                 raise ValueError(f"Invalid progress: {path}")
             reference = Path(progress["ref_path"])
             if reference not in paths_by_split["train"] or reference.parent.name != path.parent.name:

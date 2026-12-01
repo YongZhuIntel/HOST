@@ -1,5 +1,7 @@
 from pathlib import Path
+import json
 import sys
+import tempfile
 from types import SimpleNamespace
 import unittest
 
@@ -9,6 +11,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "eval/real_openloop"))
 
 from evaluate_robotwin_xpu_recovery_labels import decode, error_metrics, moving_frames
+from audit_robotwin_xpu_native_recovery import clip_statistics
+from prepare_robotwin_xpu_recovery_data import partial_progress, prepare
 
 
 class RecoveryLabelScoringTests(unittest.TestCase):
@@ -63,6 +67,34 @@ class RecoveryLabelScoringTests(unittest.TestCase):
         left, right = moving_frames(qpos, 40)
         self.assertTrue(left < 10 <= left + 7)
         self.assertTrue(right < 30 <= right + 7 < 40)
+
+    def test_partial_progress_ends_at_last_real_expert_frame(self):
+        expert = np.linspace(0, 1, 100)
+        stages = np.array(["recovery_start", "recovery"] + ["expert_suffix"] * 24)
+        frames = np.r_[[10, 10], np.arange(11, 35)]
+        progress = partial_progress(expert, frames, stages, 10)
+        np.testing.assert_array_equal(progress, expert[frames])
+        self.assertLess(progress[-1], 1)
+        for invalid in (np.r_[frames[:-1], frames[-2]], np.r_[[11], frames[1:]], frames + 90):
+            with self.assertRaises(ValueError):
+                partial_progress(expert, invalid, stages, 10)
+
+    def test_partial_label_audit_counts_all_valid_horizon_clipping(self):
+        qpos = np.zeros((26, 14))
+        qpos[-1, 0] = 6
+        result = clip_statistics(qpos, np.ones((24, 12)), 2)
+        self.assertEqual(result["valid_starts"], 2)
+        self.assertEqual(result["recovery_starts"], 2)
+        self.assertEqual(result["clipped_values"], 1)
+        self.assertEqual(result["clipped_starts"], 1)
+        self.assertEqual(result["max_normalized_delta"], 6)
+
+    def test_partial_candidates_cannot_be_prepared_as_complete_episodes(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "summary.json").write_text(json.dumps({"partial_label_audit": "passed"}))
+            with self.assertRaisesRegex(ValueError, "require --partial"):
+                prepare(root, root, root / "output")
 
 
 if __name__ == "__main__":

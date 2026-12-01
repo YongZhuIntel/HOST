@@ -41,7 +41,7 @@ def contacts(task):
     }
 
 
-def plan_and_execute(task, side, target, baseline_contacts, on_step=None):
+def create_scene_planner(task, side):
     from mplib import Planner, Pose
     from mplib.collision_detection.fcl import CollisionObject, Convex, FCLObject
     from mplib.sapien_utils import SapienPlanningWorld
@@ -94,13 +94,6 @@ def plan_and_execute(task, side, target, baseline_contacts, on_step=None):
                 f"scene_{component.entity.per_scene_id}_{component.entity.name}",
                 obj.pose, obj.shapes, obj.shape_poses,
             ))
-    arm_names = [joint.get_name() for joint in getattr(robot, f"{side}_arm_joints")]
-    indices = [names.index(name) for name in arm_names]
-    move = list(planner.move_group_joint_indices)
-    if names != list(planner.user_joint_names) or set(move) != set(indices):
-        raise ValueError("SAPIEN and MPlib arm joint orders do not agree")
-    if not all(name.startswith(("fl_" if side == "left" else "fr_")) for name in arm_names):
-        raise ValueError(f"Unexpected active arm joint names: {arm_names}")
     # These pre-existing overlaps are between stationary parts, not the two front arms.
     fixed_pairs = [("base_link", f"{wheel}_wheel_link") for wheel in ("left", "right")]
     fixed_pairs += [(f"{arm}_link{i}", f"{arm}_link{j}") for arm in ("lr", "rr")
@@ -108,6 +101,24 @@ def plan_and_execute(task, side, target, baseline_contacts, on_step=None):
     acm = world.get_allowed_collision_matrix()
     for a, b in fixed_pairs:
         acm.set_entry(a, b, True)
+    if names != list(planner.user_joint_names):
+        raise ValueError("SAPIEN and MPlib joint orders do not agree")
+    return planner, fixed_pairs
+
+
+def plan_and_execute(task, side, target, baseline_contacts, on_step=None):
+    robot = task.robot
+    entity = getattr(robot, f"{side}_entity")
+    names = [joint.get_name() for joint in entity.get_active_joints()]
+    planner, fixed_pairs = create_scene_planner(task, side)
+    world = planner.planning_world
+    arm_names = [joint.get_name() for joint in getattr(robot, f"{side}_arm_joints")]
+    indices = [names.index(name) for name in arm_names]
+    move = list(planner.move_group_joint_indices)
+    if set(move) != set(indices):
+        raise ValueError("SAPIEN and MPlib arm joint orders do not agree")
+    if not all(name.startswith(("fl_" if side == "left" else "fr_")) for name in arm_names):
+        raise ValueError(f"Unexpected active arm joint names: {arm_names}")
     start = entity.get_qpos().astype(float)
     goal = start.copy()
     goal[indices] = target

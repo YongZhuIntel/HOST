@@ -25,7 +25,19 @@ def action_rows(qpos):
     ]
 
 
-def write_candidate(path, source, candidate, frame, low, scale):
+def partial_progress(source_progress, frames, stages, frame):
+    frames = np.asarray(frames)
+    suffix = np.flatnonzero(stages == "expert_suffix")
+    if (frames.shape != stages.shape or not np.issubdtype(frames.dtype, np.integer)
+            or not 24 <= len(suffix) <= 48 or suffix[0] < 2
+            or np.any(frames[:suffix[0]] != frame)
+            or not np.array_equal(frames[suffix], np.arange(frame + 1, frame + 1 + len(suffix)))
+            or frames[-1] >= len(source_progress)):
+        raise ValueError("Invalid partial recovery source-frame coverage")
+    return source_progress[frames]
+
+
+def write_candidate(path, source, candidate, frame, low, scale, *, partial=False):
     source_info = read_json(source / "info_dtw.json")
     source_rows = read_json(source / f"{source.name}.json")["data"]
     source_qpos = np.asarray([
@@ -54,13 +66,18 @@ def write_candidate(path, source, candidate, frame, low, scale):
             for a in (head, left, right)
         ):
             raise ValueError(f"Invalid RGB arrays: {candidate}")
-        cost = cdist((qpos[suffix] - low) / scale, (source_qpos[frame:] - low) / scale, "sqeuclidean")
         source_progress = np.array([source_info["aligned_progress"][str(i)] for i in range(len(source_rows))])
-        suffix_progress = np.interp(
-            frame + dtw_progress(cost) * (len(source_rows) - 1 - frame),
-            np.arange(len(source_rows)), source_progress,
-        )
-        progress = np.concatenate((np.full(suffix[0], source_progress[frame]), suffix_progress))
+        if partial:
+            frames = arrays["expert_frame"]
+            progress = partial_progress(source_progress, frames, stages, frame)
+            np.testing.assert_allclose(qpos[suffix], source_qpos[frames[suffix]], atol=1e-6, rtol=0)
+        else:
+            cost = cdist((qpos[suffix] - low) / scale, (source_qpos[frame:] - low) / scale, "sqeuclidean")
+            suffix_progress = np.interp(
+                frame + dtw_progress(cost) * (len(source_rows) - 1 - frame),
+                np.arange(len(source_rows)), source_progress,
+            )
+            progress = np.concatenate((np.full(suffix[0], source_progress[frame]), suffix_progress))
         path.mkdir()
         for view in VIEWS:
             (path / view).mkdir()
@@ -72,19 +89,30 @@ def write_candidate(path, source, candidate, frame, low, scale):
         write_json(path / f"{path.name}.json", {"data": action_rows(qpos)})
     write_json(path / "info_dtw.json", {
         "ref_path": source_info["ref_path"],
-        "method": "recovery_hold_then_dtw_to_source_expert_suffix",
+        "method": ("partial_recovery_source_expert_frames" if partial
+                   else "recovery_hold_then_dtw_to_source_expert_suffix"),
         "aligned_progress": dict(enumerate(progress.tolist())),
     })
-    write_json(path / "source.json", {
+    metadata = {
         "source_episode": str(source), "target_frame": frame, "candidate": str(candidate), "target_fps": 24,
-    })
+    }
+    if partial:
+        metadata["expert_frames"] = frames.tolist()
+        metadata["suffix_start"] = int(suffix[0])
+        write_json(path / "partial_segment.json", {"kind": "recovery_partial_v1"})
+    write_json(path / "source.json", metadata)
     write_json(path / "task_paths.json", {"same": [str(source), *read_json(source / "task_paths.json")["same"]]})
     for name in ("instruction.txt", "instruction.pt"):
         copyfile(source / name, path / name)
 
 
-def prepare(base, candidates, root):
-    rows = read_json(candidates / "summary.json")["cases"]
+def prepare(base, candidates, root, *, partial=False):
+    summary = read_json(candidates / "summary.json")
+    if partial and summary.get("partial_label_audit") != "passed":
+        raise ValueError("Partial recovery data requires a passed native-label audit")
+    if not partial and summary.get("partial_label_audit") is not None:
+        raise ValueError("Audited partial recoveries require --partial")
+    rows = summary["cases"]
     accepted = [row for row in rows if row["passed"] and row.get("suffix_success")]
     if not accepted:
         raise ValueError("No recovery episode passed both recovery and lift gates")
@@ -113,7 +141,7 @@ def prepare(base, candidates, root):
         name = f"{source.name}_step{step}"
         candidate = candidates / f"{name}.npz"
         output = root / "train" / "lift_pot" / f"recovery_{name}"
-        write_candidate(output, source, candidate, row["target_frame"], low, scale)
+        write_candidate(output, source, candidate, row["target_frame"], low, scale, partial=partial)
         paths.append(output)
     for split, items in (("train", train + paths), ("val", val)):
         write_json(root / split / f"{DATASET}_video_paths.json", list(map(str, items)))
@@ -133,8 +161,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("base", "candidates", "output"):
         parser.add_argument(f"--{name}", type=Path, required=True)
+    parser.add_argument("--partial", action="store_true", help="Prepare audited native-rate partial recoveries")
     args = parser.parse_args()
-    prepare(args.base.resolve(strict=True), args.candidates.resolve(strict=True), args.output.resolve())
+    prepare(args.base.resolve(strict=True), args.candidates.resolve(strict=True),
+            args.output.resolve(), partial=args.partial)
 
 
 if __name__ == "__main__":

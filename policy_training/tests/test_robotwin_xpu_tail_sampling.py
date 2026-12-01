@@ -1,5 +1,6 @@
 import sys
 from pathlib import Path
+import random
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -15,7 +16,7 @@ import _ensure_project_src
 _ensure_project_src.ensure()
 
 from self_grounded_prediction.datasets.custom.mydatasets import CustomDataset
-from train_robotwin_xpu_stage1 import resolve_tail_sampling_policy
+from train_robotwin_xpu_stage1 import balanced_recovery_index, resolve_tail_sampling_policy
 
 
 class TailSamplingTests(unittest.TestCase):
@@ -95,6 +96,21 @@ class TailSamplingTests(unittest.TestCase):
                 [[str(i) for i in range(12)]], 8, action_frames_list=[4, 4], dataset_name="test")
         self.assertEqual(bounds[0], (0, 4))
 
+    def test_partial_segment_never_samples_past_its_last_real_frame(self):
+        dataset = self.dataset(7, True)
+        construct = dataset._construct_json_item
+        dataset._construct_json_item = lambda index: {**construct(index), "_partial_segment": True}
+        bounds = []
+        with patch("random.randint", side_effect=lambda a, b: bounds.append((a, b)) or b):
+            sample = dataset._get_single_item(0)
+        self.assertIn((0, 2), bounds)
+        torch.testing.assert_close(sample["action"][:, 0], torch.tensor([0.0, 1.0, 3.0, 4.0]))
+        self.assertFalse(sample["action_is_pad"].any())
+        with self.assertRaises(ValueError):
+            dataset.random_frames_to_tensor(
+                [[str(i) for i in range(7)]], 8, action_frames_list=[4, 4],
+                dataset_name="test", forced_start_idx=3, partial_segment=True)
+
     def test_resume_inherits_or_explicitly_changes_policy(self):
         config = OmegaConf.create({"data": {"train": {}}})
         old = OmegaConf.create({"data": {"train": {}}})
@@ -106,6 +122,22 @@ class TailSamplingTests(unittest.TestCase):
         self.assertIsNone(resolve_tail_sampling_policy(config, enabled, None))
         self.assertTrue(config.data.train.sample_episode_tail)
         self.assertEqual(resolve_tail_sampling_policy(config, enabled, False), {"from": True, "to": False})
+
+    def test_explicit_recovery_mix_only_replaces_lift_pot_slots(self):
+        slots = set(range(45))
+        def schedule():
+            return [balanced_recovery_index(i % 90, slots, 90, 97, random.Random(i), 0.25)
+                    for i in range(10000)]
+        selected = schedule()
+        self.assertEqual(selected, schedule())
+        lift_pot = [selected[i] for i in range(len(selected)) if i % 90 in slots]
+        fraction = sum(index >= 90 for index in lift_pot) / len(lift_pot)
+        self.assertGreater(fraction, 0.23)
+        self.assertLess(fraction, 0.27)
+        self.assertTrue(all(selected[i] == i % 90 for i in range(len(selected)) if i % 90 not in slots))
+        self.assertTrue(all(index < 97 for index in selected))
+        with self.assertRaises(ValueError):
+            balanced_recovery_index(0, slots, 90, 97, random.Random(0), float("nan"))
 
 
 if __name__ == "__main__":
