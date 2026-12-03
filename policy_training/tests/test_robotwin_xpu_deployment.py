@@ -45,7 +45,12 @@ from evaluate_robotwin_xpu_expert_replay import (
     summarize as summarize_replay,
 )
 from evaluate_robotwin_xpu_instructions import paired_inference, summarize as summarize_instructions
-from evaluate_robotwin_xpu_execution import expert_targets, instrument_topp
+from evaluate_robotwin_xpu_execution import expert_targets, instrument_topp, policy_inference_seed
+from summarize_robotwin_xpu_paired_rollouts import summarize as summarize_paired_rollouts
+from diagnose_robotwin_xpu_gripper_position import open_grippers, perturb_tcp
+from analyze_robotwin_xpu_gripper_targets import first_crossing
+from evaluate_robotwin_xpu_late_recovery import ClosureTooFar, check_closure, physical_gripper_values
+from diagnose_robotwin_xpu_gripper_dtw import load_progress, oracle_pair
 from diagnose_robotwin_xpu_sampling_confirmation import target_pair
 from robotwin_motion_diagnostics import action_diagnostic
 from prepare_robotwin_xpu_data import (
@@ -241,6 +246,155 @@ class RobotwinDeploymentTests(unittest.TestCase):
         self.assertEqual([event["side"] for event in events], ["left", "right"])
         self.assertEqual([event["step"] for event in events], [3, 3])
         self.assertAlmostEqual(events[0]["path_max_delta"], 0.1)
+
+    def test_execution_policy_seeds_are_paired_per_repeat_episode_and_chunk(self):
+        seed = policy_inference_seed(0, 2, 0)
+        self.assertEqual(seed, policy_inference_seed(0, 2, 0))
+        self.assertEqual(len({seed, policy_inference_seed(1, 2, 0),
+                              policy_inference_seed(0, 3, 0), policy_inference_seed(0, 2, 1)}), 4)
+        self.assertTrue(0 <= seed < 2**63)
+        with self.assertRaises(ValueError):
+            policy_inference_seed(-1, 2, 0)
+
+    def test_gripper_position_perturbation_checks_actual_tcp(self):
+        class Entity:
+            def __init__(self):
+                self.joints = [object() for _ in range(6)]
+                self.position = np.zeros(6)
+
+            def get_active_joints(self):
+                return self.joints
+
+            def get_qpos(self):
+                return self.position.copy()
+
+            def set_qpos(self, value):
+                self.position = value.copy()
+
+        entity = Entity()
+        robot = SimpleNamespace(left_entity=entity, left_arm_joints=entity.joints,
+                                get_left_tcp_pose=lambda: [*entity.position[:3], 1, 0, 0, 0])
+        delta, error, angle, _, _ = perturb_tcp(SimpleNamespace(robot=robot), "left", 9)
+        self.assertAlmostEqual(delta[0], -0.09, places=4)
+        self.assertLess(error, 0.002)
+        self.assertLess(angle, 5)
+        entity.position[:] = 0
+        delta, error, _, _, _ = perturb_tcp(SimpleNamespace(robot=robot), "left", 9, "backward_y")
+        self.assertAlmostEqual(delta[1], -0.09, places=4)
+        self.assertLess(error, 0.002)
+        robot.get_left_tcp_pose = lambda: [0, 0, 0, 1, 0, 0, 0]
+        with self.assertRaisesRegex(ValueError, "IK error"):
+            perturb_tcp(SimpleNamespace(robot=robot), "left", 9)
+
+    def test_gripper_counterfactual_changes_physical_and_observed_state(self):
+        class Joint:
+            def set_drive_target(self, value):
+                self.target = value
+
+        class Entity:
+            def __init__(self):
+                self.joints = [Joint(), Joint()]
+                self.position = np.zeros(2)
+
+            def get_active_joints(self):
+                return self.joints
+
+            def get_qpos(self):
+                return self.position.copy()
+
+            def set_qpos(self, value):
+                self.position = value.copy()
+
+        entity = Entity()
+        robot = SimpleNamespace(left_entity=entity, left_gripper_scale=[0.0, 2.0],
+                                right_gripper_scale=[1.0, 3.0],
+                                left_gripper=[(entity.joints[0], 1, 0)],
+                                right_gripper=[(entity.joints[1], -1, 0.25)])
+        open_grippers(robot, 0.5)
+        np.testing.assert_allclose(entity.position, [1.0, -1.75])
+        self.assertEqual([joint.target for joint in entity.joints], [1.0, -1.75])
+        self.assertEqual((robot.left_gripper_val, robot.right_gripper_val), (0.5, 0.5))
+
+    def test_closure_crossing_excludes_already_closed_inputs(self):
+        self.assertIsNone(first_crossing(0.0, [0.0, 0.08]))
+        self.assertEqual(first_crossing(0.1, [0.09]), 0)
+        self.assertIsNone(first_crossing(0.5, [0.1, 0.2]))
+        self.assertEqual(first_crossing(0.5, [0.3, 0.1, 0.09]), 2)
+
+    def test_recovery_closure_requires_both_hands_within_one_cm(self):
+        check_closure(0.5, 0.5, [0.2, 0.2])
+        check_closure(0.5, 0.4, [0.009, 0.009])
+        with self.assertRaises(ClosureTooFar):
+            check_closure(0.5, 0.49, [0.009, 0.01])
+
+    def test_recovery_checks_physical_not_commanded_gripper(self):
+        joint = object()
+        entity = SimpleNamespace(get_qpos=lambda: np.array([0.3]), get_active_joints=lambda: [joint])
+        robot = SimpleNamespace(left_entity=entity, right_entity=entity,
+                                left_gripper=[(joint, 1, 0)], right_gripper=[(joint, 1, 0)],
+                                left_gripper_scale=[0.1, 0.5], right_gripper_scale=[0.1, 0.5],
+                                left_gripper_val=0.9, right_gripper_val=0.9)
+        np.testing.assert_allclose(physical_gripper_values(robot), [0.5, 0.5])
+
+    def test_short_demo_uses_same_window_for_gripper_progress_comparison(self):
+        windows = []
+        for pointer in (56, 66, 75, 84):
+            start, step = SelfGroundedPredictorEval._frame_to_window_center_impl(
+                SimpleNamespace(action_frames=24), pointer, 85, 6)
+            keyframes = [min(start + i * step, 84) for i in range(6)]
+            windows.append(SelfGroundedPredictorEval._downsample_segments_to_vae_indices(
+                keyframes, 24, 6, 85))
+        self.assertTrue(all(window == windows[0] for window in windows))
+        self.assertEqual(windows[0], [0, 6, 12, 18, 24, 30, 36, 42, 48, 54, 60,
+                                      66, 72, 75, 78, 81, 84, 84, 84, 84, 84])
+
+    def test_gripper_dtw_oracle_pair_and_metadata_validation(self):
+        path = self.root / "info_dtw.json"
+        path.write_text(json.dumps({"ref_path": "reference", "aligned_progress": {"0": 0.0, "1": 0.5, "2": 1.0}}))
+        reference, progress = load_progress(path)
+        self.assertEqual(reference, "reference")
+        self.assertEqual(oracle_pair(progress, 1, 24), [0.5, 1.0])
+        path.write_text(json.dumps({"ref_path": "reference", "aligned_progress": {"0": 0.5, "1": 0.2}}))
+        with self.assertRaisesRegex(ValueError, "nonmonotonic"):
+            load_progress(path)
+
+    def test_paired_rollout_summary_rejects_bad_seed_and_truncated_failure(self):
+        checkpoints = {name: self.root / name for name in ("control", "recovery")}
+        for branch in checkpoints:
+            directory = self.root / branch / "repeat0/episode2"
+            directory.mkdir(parents=True)
+            row = {
+                "episode": 2, "seed": 123, "policy_repeat_seed": 0, "instruction": "lift",
+                "model_id": 0, "source_indices": [0, 1], "step_limit": 400,
+                "initial": {"qpos": [0], "physical_arm_qpos": [0], "pot_pose": [0]},
+                "success": branch == "recovery", "actions_executed": 400,
+                "approach_metrics": {}, "topp_events": [],
+            }
+            summary = {
+                "episodes": [row], "mode": "model", "policy_repeat_seed": 0,
+                "policy_seed_scheme": "sha256 robotwin-policy-v1 repeat:episode:chunk",
+                "server_metadata": {"deterministic": True, "checkpoint_dir": str(checkpoints[branch]),
+                                    "execute_steps": 8, "diffusion_steps": 1},
+            }
+            (directory / "summary.json").write_text(json.dumps(summary))
+            detail = {**row, "chunks": [{"policy_seed": policy_inference_seed(0, 2, 0)}]}
+            (directory / "episode2.json").write_text(json.dumps(detail))
+        result = summarize_paired_rollouts(self.root, checkpoints, [2], [0], {2})
+        self.assertEqual(result["groups"]["all"]["discordant"]["recovery_only"], 1)
+        path = self.root / "control/repeat0/episode2/episode2.json"
+        detail = json.loads(path.read_text())
+        detail["chunks"][0]["policy_seed"] += 1
+        path.write_text(json.dumps(detail))
+        with self.assertRaisesRegex(ValueError, "seeded inference"):
+            summarize_paired_rollouts(self.root, checkpoints, [2], [0], {2})
+        detail["chunks"][0]["policy_seed"] -= 1
+        path.write_text(json.dumps(detail))
+        path = self.root / "control/repeat0/episode2/summary.json"
+        summary = json.loads(path.read_text())
+        summary["episodes"][0]["actions_executed"] = 8
+        path.write_text(json.dumps(summary))
+        with self.assertRaisesRegex(ValueError, "rollout metadata"):
+            summarize_paired_rollouts(self.root, checkpoints, [2], [0], {2})
 
     def test_execution_diagnostic_reads_exact_prepared_resampling_indices(self):
         member = "aloha-agilex_clean_50/data/episode0.hdf5"
