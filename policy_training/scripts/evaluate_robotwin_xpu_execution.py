@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 from io import BytesIO
 import json
 import os
@@ -79,6 +80,13 @@ def instrument_topp(task, events):
         planner.TOPP = wrapped
 
 
+def policy_inference_seed(repeat_seed, episode, chunk):
+    if any(type(value) is not int or value < 0 for value in (repeat_seed, episode, chunk)):
+        raise ValueError("Policy repeat seed, episode and chunk must be nonnegative integers")
+    key = f"robotwin-policy-v1:{repeat_seed}:{episode}:{chunk}".encode()
+    return int.from_bytes(hashlib.sha256(key).digest()[:8], "big") % (2**63)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--mode", choices=("expert", "model"), required=True)
@@ -92,6 +100,8 @@ def main():
     parser.add_argument("--max-actions", type=int, help="Stop after this many executed actions")
     parser.add_argument("--expected-checkpoint", type=Path, help="Require this model checkpoint on the server")
     parser.add_argument("--approach-metrics", action="store_true", help="Measure expert path and grasp distances")
+    parser.add_argument("--policy-seed", type=int,
+                        help="Set deterministic paired policy noise seed, distinct from the scene seed")
     args = parser.parse_args()
     if min(args.episodes) < 0 or len(set(args.episodes)) != len(args.episodes):
         parser.error("Episodes must be distinct and nonnegative")
@@ -101,6 +111,8 @@ def main():
         if args.mode != "model":
             parser.error("--expected-checkpoint requires model mode")
         args.expected_checkpoint = args.expected_checkpoint.resolve(strict=True)
+    if args.policy_seed is not None and (args.mode != "model" or args.policy_seed < 0):
+        parser.error("--policy-seed requires model mode and a nonnegative integer")
     if os.environ.get("ROBOTWIN_CAMERA_SHADER") != "default" or os.environ.get("ROBOTWIN_CAMERA_NEAR") != "0.02":
         raise ValueError("Set ROBOTWIN_CAMERA_SHADER=default and ROBOTWIN_CAMERA_NEAR=0.02")
     if os.environ.get("ROBOTWIN_LIFT_POT_MODEL_ID") != "0":
@@ -145,6 +157,8 @@ def main():
             }
             if args.expected_checkpoint is not None:
                 expected_metadata["checkpoint_dir"] = str(args.expected_checkpoint)
+            if args.policy_seed is not None:
+                expected_metadata["deterministic"] = True
             for key, value in expected_metadata.items():
                 if server_metadata.get(key) != value:
                     raise ValueError(f"Server metadata mismatch for {key}: {server_metadata.get(key)!r}")
@@ -193,13 +207,19 @@ def main():
                     original_infer = client.infer
 
                     def logged_infer(observation):
-                        response = original_infer(observation)
-                        chunks.append({
+                        seed = (None if args.policy_seed is None else
+                                policy_inference_seed(args.policy_seed, episode_id, len(chunks)))
+                        request = observation if seed is None else {**observation, "seed": seed}
+                        response = original_infer(request)
+                        chunk = {
                             "start_action": task.take_action_cnt,
                             "state": np.asarray(observation["observation.state"]).tolist(),
                             "instruction": observation["task"],
                             "predicted_actions": np.asarray(response["action"]).tolist(),
-                        })
+                        }
+                        if seed is not None:
+                            chunk["policy_seed"] = seed
+                        chunks.append(chunk)
                         return response
 
                     client.infer = logged_infer
@@ -215,6 +235,8 @@ def main():
                     "success": bool(task.eval_success), "actions_executed": task.take_action_cnt,
                     "final": observe_task(task), "topp_events": events, "steps": steps, "chunks": chunks,
                 }
+                if args.policy_seed is not None:
+                    result["policy_repeat_seed"] = args.policy_seed
                 if args.approach_metrics:
                     from evaluate_robotwin_xpu_recovery import WINDOW_STEPS, window_geometry
 
@@ -236,12 +258,16 @@ def main():
                       f"actions={task.take_action_cnt} TOPP_events={len(events)}", flush=True)
             finally:
                 task.close_env(clear_cache=True)
-        (args.output_dir / "summary.json").write_text(json.dumps({
+        summary = {
             "mode": args.mode, "archive": str(args.archive), "prepared_dir": str(args.prepared_dir),
             "camera_shader": "default", "camera_near": 0.02, "pot_model_id": 0,
             "qpos_semantics": "Arm drive targets and commanded gripper values, as used in policy observations",
             "server_metadata": server_metadata, "episodes": results,
-        }, indent=2, allow_nan=False) + "\n")
+        }
+        if args.policy_seed is not None:
+            summary["policy_seed_scheme"] = "sha256 robotwin-policy-v1 repeat:episode:chunk"
+            summary["policy_repeat_seed"] = args.policy_seed
+        (args.output_dir / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
 
 
 if __name__ == "__main__":
